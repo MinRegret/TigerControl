@@ -1,0 +1,3 @@
+[submodule "docs/tigercontrol"]
+	path = docs/tigercontrol
+	url = https://github.com/MinRegret/TigerControl.git
