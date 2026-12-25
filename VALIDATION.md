@@ -16,6 +16,33 @@ See the [installation and test commands](README.md). The [pre-review revision](h
 
 See [controller checks](tests/test_control_algorithms.py), [dynamics checks](tests/test_environment_dynamics.py), [filter checks](tests/test_filter.py) and [optimizer checks](tigercontrol/utils/optimizers/tests/). Stage costs use the current state and action, followed by a transition. Observation noise and process noise have separate roles. Closed-loop comparisons use matching random draws. Grid search scores the final smoothing window of equal-length trials.
 
+## Scientific reproducibility
+
+### DynaBoost with GPC weak controllers
+
+Linearized losses can drive unconstrained weak learners arbitrarily far. DynaBoost now projects each built-in GPC learner's stacked coefficients onto a Frobenius ball. With $h$ disturbance lags the default radius is $1/\sqrt{h}$. By Cauchy–Schwarz the learned correction then has norm at most the largest disturbance norm in memory. This bound excludes the feedback term $-Kx$. The radius is an implementation choice. It does not imply closed-loop stability or the hypotheses of [Agarwal et al., Theorem 3.2](https://proceedings.mlr.press/v119/agarwal20b/agarwal20b.pdf).
+
+Set a finite positive `radius` in `controller_hyperparams` to override the default. Custom learners remain responsible for their own constraints. Standalone GPC retains its existing behavior.
+
+Run `python scripts/check_boosting.py` after [installation](README.md#running-the-examples). The script uses 20 paired 4,000-step paths with $x_0=0$, $A=0.8$, $B=1$, $K=0$, memory 5 and step size 0.0001. Random-walk increments have standard deviation 0.3 and each new disturbance is clipped to $[-1,1]$. This uses the disturbance law of Figure 1 with a specified scalar plant. The original system draws were unavailable.
+
+| Controller | Mean quadratic stage cost |
+| --- | ---: |
+| Five-learner DynaBoost, [previous revision](https://github.com/MinRegret/TigerControl/tree/e6e28f651a1686d999f7441a9a8ac0da99851198) | 57.116 |
+| Five-learner DynaBoost, new default | 1.514 |
+| GPC alone, same radius, four replay transitions | 1.311 |
+| GPC alone, same radius, five replay transitions | 1.214 |
+
+The projection removed the large losses in this example. Standalone GPC still won on every path with either replay length. The ensemble's five action slots span four transitions.
+
+### Correction to the bandit-control paper
+
+[Gradu, Hallman and Hazan, §7.1, p. 8](https://proceedings.neurips.cc/paper_files/paper/2020/file/7a1d9028a78f418cb8f01909a348d9b2-Paper.pdf#page=8) gives random-walk increment variance $1/T$ and then approximates it by $0.3^2$. At $T=1000$, the stated variance is $0.001$, so the standard deviation is about **0.0316**. The two variances differ by a factor of 90.
+
+Run `python scripts/check_walk_scale.py` for an independent covariance calculation on the paper's double integrator. With zero initial state and zero initial walk before the first increment, expected mean LQR cost is 8.11 for $1/T$ and 730.27 for $0.3^2$. Figure 1(e) is consistent with the smaller variance. This comparison cannot establish which code generated the original figure.
+
+For the sine experiments the paper uses $\sin(t/(20\pi))$. The [archived notebook](research/notebooks/BPC-GPC-LQR%20Comparison%20on%20Sine%20Noise.ipynb) uses $\sin(t/(2\pi))$. Controller rankings can change with the frequency. The clipped random walk in the boosting example above belongs to a separate experiment.
+
 ## Experiments and limits
 
 - The sinusoidal sweep evaluates 75 configurations, 25 exploration seeds and 1,000 steps. It checks a batched implementation against the controller API and displays selected plots. The 100-dimensional experiment caps an invalid exploration radius at 0.99 so the projected decision set exists.

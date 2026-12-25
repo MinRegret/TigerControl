@@ -1,5 +1,7 @@
 """DynaBoost 1 from Agarwal et al., Boosting for Control (2020)."""
 
+import math
+
 import jax
 import jax.numpy as np
 
@@ -13,7 +15,17 @@ class DynaBoost(DisturbanceController):
 
     Use 'GPC' for environment-based disturbance-action learners or supply
     an environment-based class with params, determine_action and update_params.
-    The ensemble, not each hypothetical learner, observes transitions.
+    Only the ensemble observes transitions.
+
+    A linear loss can drive an unconstrained weak learner arbitrarily far.
+    Built-in GPC learners project their stacked disturbance coefficients
+    onto a Frobenius ball after each update. Pass a finite positive
+    controller_hyperparams['radius'] to choose its radius. The default
+    (also used for None) is 1/sqrt(h), where h is the learner's disturbance
+    memory. By Cauchy-Schwarz this bounds the learned correction by the
+    largest disturbance norm in memory. It does not bound the feedback
+    term -Kx or guarantee stability. Custom learners supply their own
+    constraints.
     """
 
     def __init__(self, env, controller_id='GPC', controller_hyperparams=None,
@@ -25,11 +37,17 @@ class DynaBoost(DisturbanceController):
         weak = controller_id
         if controller_id in ('GPC', 'GPC_v2'):
             weak = GPC_v2
-            if 'HH' in params:
-                params.setdefault('look_back', params.pop('HH'))
         elif isinstance(controller_id, str):
             weak = controller(controller_id)
+        if weak is GPC_v2 and 'HH' in params:
+            params.setdefault('look_back', params.pop('HH'))
         self.controllers = [weak(env=env, **params) for _ in range(N)]
+        if weak is GPC_v2:
+            for learner in self.controllers:
+                if learner.radius is None:
+                    learner.radius = 1.0 / math.sqrt(learner.H)
+                elif not math.isfinite(learner.radius):
+                    raise ValueError("radius must be finite and positive")
         memory = max(getattr(learner, 'H', H) for learner in self.controllers)
         self._init_history(env.n, env.m, H, memory)
         self.past_partial_actions = np.zeros((N + 1, H, self.m, 1))

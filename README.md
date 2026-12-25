@@ -4,6 +4,8 @@ TigerControl is a research framework for comparing controllers on simulated dyna
 
 The [original revision](https://github.com/MinRegret/TigerControl/tree/b1ca0617cbb2198f9d5cb37f725f3d7accbab08f) preserves the historical code and notebooks. The corrected version changes some results. See the [validation notes](VALIDATION.md) for references, implementation choices and limits on reproduction.
 
+[Scientific reproducibility](VALIDATION.md#scientific-reproducibility) covers the DynaBoost projection, its comparison with GPC and the random-walk variance correction in the bandit-control paper.
+
 ## Running the examples
 
 From a checkout on Linux with Python 3.12, run the following commands.
