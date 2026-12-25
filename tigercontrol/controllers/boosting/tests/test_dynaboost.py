@@ -1,165 +1,32 @@
-""" 
-test DynaBoost controller
-note: n=3 seems to do consistently better than other n's...
-"""
-import jax.numpy as np
+"""DynaBoost 1, from Agarwal et al. (2020), Algorithm 1."""
+
+import jax.numpy as jnp
+import numpy as np
+
 import tigercontrol
-from tigercontrol.utils.optimizers.ogd import OGD
-from tigercontrol.utils.optimizers.losses import mse
-import matplotlib.pyplot as plt
-from tigercontrol.utils.random import set_key
-from tqdm import tqdm
-
-def avg_regret(loss):
-        avg_regret = []
-        cur_avg = 0
-        for i in range(len(loss)):
-            cur_avg = (i / (i + 1)) * cur_avg + loss[i] / (i + 1)
-            avg_regret.append(cur_avg)
-        return avg_regret
-
-def test_dynaboost(steps=5000, show=False):
-    test_dynaboost_arma(steps=steps, show=show)
-    #test_dynaboost_lstm(steps=steps, show=show)
-    print("test_dynaboost passed")
-
-def avg_regret(loss):
-    avg_regret = []
-    cur_avg = 0
-    for i in range(len(loss)):
-        cur_avg = (i / (i + 1)) * cur_avg + loss[i] / (i + 1)
-        avg_regret.append(cur_avg)
-    return avg_regret
-
-def test_dynaboost_lstm(steps=500, show=True):
-    # controller initialize
-    T = steps
-    controller_id = "LSTM"
-    ogd = OGD(learning_rate=0.01)
-    controller_params = {'n':1, 'm':1, 'l':5, 'h':10, 'optimizer':ogd}
-    controllers = []
-    Ns = [1, 3, 6]
-    for n in Ns: # number of weak learners
-        controller = tigercontrol.controller("DynaBoost")
-        controller.initialize(controller_id, controller_params, n, reg=1.0) # regularization
-        controllers.append(controller)
-
-    # regular AutoRegressor for comparison
-    autoreg = tigercontrol.controller("AutoRegressor")
-    autoreg.initialize(p=4) # regularization
-
-    # environment initialize
-    p, q = 4, 0
-    environment = tigercontrol.environment("LDS")
-    y_true = environment.initialize(p, q, noise_magnitude=0.1)
- 
-    # run all boosting controller
-    result_list = [[] for n in Ns]
-    last_value = []
-    autoreg_loss = []
-    for i in range(T):
-        y_next = environment.step()
-
-        # predictions for every boosting controller
-        for result_i, controller_i in zip(result_list, controllers):
-            y_pred = controller_i.predict(y_true)
-            result_i.append(mse(y_next, y_pred))
-            controller_i.update(y_next)
-
-        # last value and autoregressor predictions
-        last_value.append(mse(y_true, y_next))
-        autoreg_loss.append(mse(autoreg.predict(y_true), y_next))
-        autoreg.update(y_next)
-        y_true = y_next
-            
-    # plot performance
-    if show:
-        start = 100
-        x = np.arange(start, steps)
-        plt.figure(figsize=(12,8))
-
-        # plot every boosting controller loss
-        for n, results in zip(Ns, result_list):
-            print("Mean loss for n={}: {}".format(n, np.mean(np.array(results[start:]))))
-            plt.plot(x, avg_regret(results[start:]), label="DynaBoost, n={}".format(n))
-
-        # plot loss for last value and autoregressor controllers
-        print("Mean loss for LastValue: {}".format(np.mean(np.array(last_value[start:]))))
-        plt.plot(x, avg_regret(last_value[start:]), label="Last value controller")
-        print("Mean loss for AutoRegressor: {}".format(np.mean(np.array(autoreg_loss[start:]))))
-        plt.plot(x, avg_regret(autoreg_loss[start:]), label="AutoRegressor controller")
-
-        plt.title("DynaBoost controller on LQR environment")
-        plt.legend()
-        plt.show(block=False)
-        plt.pause(10)
-        plt.close()
+from tigercontrol.environments import LDS
 
 
-def test_dynaboost_arma(steps=500, show=True):
-    # controller initialize
-    T = steps
-    controller_id = "AutoRegressor"
-    controller_params = {'p':18, 'optimizer':OGD}
-    Ns = [64]
-    timelines = [6, 9, 12]
-
-    # regular AutoRegressor for comparison
-    autoreg = tigercontrol.controller("AutoRegressor")
-    autoreg.initialize(p=18, optimizer = OGD) 
-
-    fig, ax = plt.subplots(nrows=1, ncols=3)
-    cur = 0
-
-    # run all boosting controller
-    for timeline in timelines:
-
-        # environment initialize
-        environment = tigercontrol.environment("ENSO")
-        x, y_true = environment.initialize(input_signals = ['oni'], timeline = timeline)
-        controllers = []
-
-        for n in Ns: # number of weak learners
-            controller = tigercontrol.controller("DynaBoost")
-            controller.initialize(controller_id, controller_params, n, reg=0.0) # regularization
-            controllers.append(controller)
-
-        result_list = [[] for n in Ns]
-        autoreg_loss = []
-
-        for i in tqdm(range(T)):
-
-            # predictions for every boosting controller
-            for result_i, controller_i in zip(result_list, controllers):
-                y_pred = controller_i.predict(x)
-                result_i.append(mse(y_true, y_pred))
-                controller_i.update(y_true)
-
-            # last value and autoregressor predictions
-            autoreg_loss.append(mse(autoreg.predict(x), y_true))
-            autoreg.update(y_true)
-            x, y_true = environment.step()
-            
-        # plot performance
-        if show:
-
-            start = T//2
-
-            # plot every boosting controller loss
-            for n, results in zip(Ns, result_list):
-                print("Mean loss for n={}: {}".format(n, np.mean(np.array(results))))
-                ax[cur].plot(avg_regret(results[-start:]), label="DynaBoost, n={}".format(n))
-
-            # plot loss for last value and autoregressor controllers
-            print("Mean loss for AutoRegressor: {}".format(np.mean(np.array(autoreg_loss))))
-            ax[cur].plot(avg_regret(autoreg_loss[-start:]), label="AutoRegressor controller")
-            ax[cur].legend(loc="upper right", fontsize=8)
-
-        cur += 1
-
-    fig.tight_layout()
-    plt.show()
-
-
-if __name__ == "__main__":
-    test_dynaboost(show=True)
+def test_dynaboost():
+    # Two weak learners, one disturbance coefficient each. Their distinct
+    # predictions make the order of the partial mixtures observable.
+    env = LDS(1, 1, system_params={'A': [[.5]], 'B': [[1.]]})
+    boost = tigercontrol.controller('DynaBoost')(
+        env, 'GPC', {'H': 1, 'lr': .01}, N=2, H=2,
+        cost_fn=lambda x, u: jnp.sum(x**2 + 3 * u**2))
+    first, second = boost.controllers
+    first.params = jnp.array([[[.2]]])
+    second.params = jnp.array([[[.5]]])
+    # x0=0, w0=1, w1=2. The last transition includes the actual
+    # ensemble action .4, not either individual learner's action.
+    np.testing.assert_allclose(boost.get_action(jnp.array([0.])), [0.])
+    np.testing.assert_allclose(boost.get_action(jnp.array([1.])), [.4])
+    np.testing.assert_allclose(boost.get_action(jnp.array([2.9])), [.8])
+    np.testing.assert_allclose(boost.w[-2:, 0, 0], [1., 2.])
+    np.testing.assert_allclose(boost.past_partial_actions[:, :, 0, 0],
+                               [[0., 0.], [.2, .4], [.4, .8]])
+    # The gradient at prefix zero is (4, 0), at prefix one (4.4, 2.4).
+    # The weak policy's Jacobian across these two times is (1, 2).
+    boost.update()
+    np.testing.assert_allclose(first.params, .2 - .01 * 4)
+    np.testing.assert_allclose(second.params, .5 - .01 * (4.4 + 2 * 2.4))

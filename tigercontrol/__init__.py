@@ -4,6 +4,8 @@ import tigercontrol
 from tigercontrol import error
 from tigercontrol.environments import environment, environment_registry
 from tigercontrol.controllers import controller, controller_registry, CustomController, register_custom_controller
+from tigercontrol.planners import planner, planner_registry
+from tigercontrol.experiments import Experiment
 from tigercontrol.help import help
 from tigercontrol.utils import set_key
 
@@ -15,11 +17,15 @@ set_key()
 
 
 __all__ = [
-    "controller", 
-    "environment", 
+    "controller",
+    "environment",
     "CustomController",
-    "register_custom_controller", 
-    "Experiment", 
-    "help", 
+    "register_custom_controller",
+    "Experiment",
+    "planner",
+    "planner_registry",
+    "environment_registry",
+    "controller_registry",
+    "help",
     "set_key",
 ]

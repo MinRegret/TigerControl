@@ -1,47 +1,54 @@
-import jax 
-import jax.numpy as np
-import numpy.random as random
+"""Direct JAX implementation of the finite-memory GPC example."""
+
+import jax
+import jax.numpy as jnp
 import matplotlib.pyplot as plt
-from scipy.linalg import solve_discrete_are as dare
+import numpy as np
+from scipy.linalg import solve_discrete_are
 
-n, m, A, B = 2, 1, np.array([[1., 1.], [0., 1.]]), np.array([[0.], [1.]])
-Q, R = np.eye(N = n), np.eye(N = m)
-x0 = np.zeros((n, 1))
 
-T, H, M, lr, steps = 200, 10, 10, 0.001, 1
-W = random.normal(size = (T, n, 1))
-W = np.sin(np.arange(T)/(2*np.pi)).reshape((T, 1)) @ np.ones((1,2))
+A = jnp.array([[1., 1.], [0., 1.]])
+B = jnp.array([[0.], [1.]])
+T, H, M, lr = 200, 10, 10, .001
+P = solve_discrete_are(A, B, np.eye(2), np.eye(1))
+K = jnp.asarray(np.linalg.solve(np.eye(1) + B.T @ P @ B, B.T @ P @ A))
+W = jnp.sin(jnp.arange(T) / (2 * jnp.pi))[:, None] * jnp.ones((1, 2))
 
-P = dare(A, B, Q, R)
-K = np.linalg.inv(R + B.T @ P @ B) @ (B.T @ P @ A)
 
-x, loss_lqr = x0, []
-for t in range(T):
-    u = - K @ x
-    loss_lqr.append((x.T @ Q @ x + u.T @ R @ u)[0][0])
-    x = A @ x + B @ u + W[t]
+def policy(params, x, history):
+    return -K @ x + jnp.einsum("ijk,ik->j", params, history)
 
-def counterfact_loss(E, W):
-    y, cost = np.zeros((n, 1)), 0
+
+def counterfactual_loss(params, history):
+    # Replay H transitions at the current parameters and score the last state.
+    y = jnp.zeros(2)
     for h in range(H):
-        v = - K @ y + np.tensordot(E, W[h : h+M], axes = ([0, 2], [0, 1]))
-        cost += (y.T @ Q @ y + v.T @ R @ v)[0][0]
-        y = A @ y + B @ v + W[h+M]
-    return cost
+        u = policy(params, y, history[h:h+M])
+        y = A @ y + B @ u + history[h+M]
+    v = policy(params, y, history[-M:])
+    return y @ y + v @ v
 
-grad = jax.jit(jax.grad(counterfact_loss))
-E = np.zeros((M, m, n))
 
-x, loss_er_feed = x0, []
-for t in range(T):
-    u = - K @ x + (np.tensordot(E, W[t-M : t], axes = ([0, 2], [0, 1])) if t-M >= 0 else 0)
-    loss_er_feed.append((x.T @ Q @ x + u.T @ R @ u)[0][0])
-    x = A @ x + B @ u + W[t]
-    
-    if t+1-M-H >= 0:
-        for _ in range(steps):            
-            E = E - lr * grad(E, W[t+1-M-H: t+1])
+def evaluate(learning_rate):
+    gradient = jax.jit(jax.grad(counterfactual_loss))
+    params = jnp.zeros((M, 1, 2))
+    history = jnp.zeros((M+H, 2))
+    x = jnp.zeros(2)
+    losses = []
+    for w in W:
+        u = policy(params, x, history[-M:])
+        losses.append(x @ x + u @ u)
+        params -= learning_rate * gradient(params, history)
+        x = A @ x + B @ u + w
+        history = jnp.concatenate([history[1:], w[None]])
+    return np.asarray(losses)
 
-plt.plot(loss_lqr, color = 'blue')
-plt.plot(loss_er_feed, color = 'orange')
-plt.show()
+
+if __name__ == "__main__":
+    for name, rate in [("LQR", 0.), ("GPC", lr)]:
+        losses = evaluate(rate)
+        assert np.isfinite(losses).all()
+        print(name, losses.mean())
+        plt.plot(losses, label=name)
+    plt.legend()
+    plt.show()

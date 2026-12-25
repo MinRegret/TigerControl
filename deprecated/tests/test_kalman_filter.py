@@ -1,40 +1,28 @@
-# test the KalmanFilter controller class
+"""Recover a constant scalar signal from independent noisy measurements."""
 
-import tigercontrol
-import jax.numpy as np
 import jax.random as random
-from tigercontrol.utils import generate_key
-import matplotlib.pyplot as plt
-from tigercontrol.controllers.kalman_filter import KalmanFilter
+import numpy as np
 
-# Test Kalman Filter for constant signal x = 0.5 with measurement noise 0.1
-def test_kalman_filter(steps=100, show_plot=True):
-    T = steps 
+from tigercontrol.utils.filters.kalman_filter import KalmanFilter
 
-    x_true = 1
-    env_noise = 0.3
-    x0 = 0
 
-    controller = KalmanFilter()
-    controller.initialize(x0, 1, 0, 1, 1, 0, env_noise)
-
-    loss = lambda x_true, x_pred: (x_true - x_pred)**2
-
-    results = []
-    for i in range(T):
-        z = x_true + float(random.normal(generate_key(), shape = (1,)) * env_noise)
-        x_pred = controller.step(0, z)
-        cur_loss = float(loss(x_true, x_pred))
-        results.append(cur_loss)
+def test_kalman_filter(steps=100, show_plot=False):
+    x_true, sigma = 1.0, 0.3
+    # R is a variance, while Gaussian samples are scaled by standard deviation.
+    controller = KalmanFilter(x=0, A=1, B=0, H=1, P=1, Q=0, R=sigma**2)
+    observations = x_true + sigma * random.normal(random.PRNGKey(42), (steps,))
+    estimates = [float(controller.step(0, z)[0, 0]) for z in observations]
+    # Closed-form Gaussian posterior for a N(0, 1) prior on a constant.
+    expected = np.cumsum(np.asarray(observations, dtype=float)) / (np.arange(1, steps + 1) + sigma**2)
+    np.testing.assert_allclose(estimates, expected, atol=1e-6)
+    np.testing.assert_allclose(controller.P, sigma**2 / (steps + sigma**2), rtol=1e-6)
 
     if show_plot:
-        plt.plot(results)
-        plt.title("KalmanFilter controller on constant signal")
-        plt.show(block=False)
-        plt.pause(15)
-        plt.close()
-    print("test_kalman_filter passed")
-    return
+        import matplotlib.pyplot as plt
+        plt.plot((x_true - np.array(estimates))**2)
+        plt.title("Kalman filter squared error on a constant signal")
+        plt.show()
 
-if __name__=="__main__":
-    test_kalman_filter()
+
+if __name__ == "__main__":
+    test_kalman_filter(show_plot=True)

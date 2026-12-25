@@ -1,80 +1,87 @@
+"""Bandit perturbation controller for known linear dynamics."""
+
 import jax.numpy as np
-import numpy as onp
-import tigercontrol
-from tigercontrol.controllers import Controller
-from jax import grad,jit
-import jax.random as random
+from jax import random
+
+from tigercontrol.controllers.core import DisturbanceController
+from tigercontrol.controllers.lqr import LQR
 from tigercontrol.utils import generate_key
-import jax
-import scipy
-from tigercontrol.controllers import LQR
 
-# BPC definition
-class BPC(Controller):
-    def __init__(self, A, B, H = 3, HH = 3, lr = 0.001, delta = 0.1, include_bias = True, project = True):
-        self.n, self.m = B.shape
-        self.A, self.B = A, B
 
-        self.lr, self.delta, self.H, self.HH = lr, delta, H, HH
+def sample_direction(key, dimension):
+    """One independent uniform sample from the parameter unit sphere."""
+    v = random.normal(key, (dimension,))
+    return v / np.linalg.norm(v)
+
+
+def bandit_update(params, directions, delayed, cost, t, lr, delta, project=True):
+    """Pure Algorithm 2 update for online use and batched JAX rollouts.
+
+    Round t is zero-based. The directions and delay queue contain the
+    most recent HH directions and the preceding HH-1 estimates.
+    """
+    scale = np.where(t >= len(directions), params.size * cost / delta, 0.)
+    estimate = scale * directions.sum(axis=0)
+    queue = np.concatenate((delayed, estimate[None]))
+    params = params - lr / (t + 1)**.75 * queue[0]
+    if project:
+        radius = 1 - delta
+        params *= radius / np.maximum(radius, np.linalg.norm(params))
+    return params, queue[1:]
+
+
+class BPC(DisturbanceController):
+    """Gradu, Hallman & Hazan (2020), Algorithm 2.
+
+    H sets the policy memory. HH sets the bandit loss memory and defaults
+    to H. The optional affine extension treats bias coordinates as part of
+    the same parameter vector, perturbation sphere and projection ball.
+    Set include_bias=False for the paper's linear policy.
+    """
+
+    def __init__(self, A, B, H=3, HH=None, lr=0.001, delta=0.1,
+                 include_bias=True, project=True, K=None):
+        if delta <= 0 or (project and delta >= 1):
+            raise ValueError("delta must be positive and below 1 when projecting")
+        self.A, self.B = np.asarray(A), np.asarray(B)
+        self._init_history(*self.B.shape, H, H if HH is None else HH)
+        self.lr, self.delta = lr, delta
         self.include_bias, self.project = include_bias, project
-
-        self.t = 1 
-
-        self.K, self.M, self.bias = LQR(A, B).K, np.zeros((H, self.m, self.n)), np.zeros((self.m, 1))
-
-        # Past H + HH noises 
-        self.w = np.zeros((H + HH, self.n, 1))
-
-        # past state and past action
-        self.x, self.u = np.zeros((self.n, 1)), np.zeros((self.m, 1))
-
-        def _generate_uniform(shape, norm=1.00):
-            v = random.normal(generate_key(), shape=shape)
-            v = norm * v / np.linalg.norm(v)
-            return v
-
-        self._generate_uniform = _generate_uniform
-        self.eps = self._generate_uniform((H+HH, H, self.m, self.n))
-        self.eps_bias = self._generate_uniform((H+HH, self.m, 1))
-
-
-    def update(self, cost):
-        # 1. Get gradient estimates
-        delta_M = cost * np.sum(self.eps, axis = 0)
-        delta_bias = cost * np.sum(self.eps_bias, axis = 0)
-
-        # 2 Execute updates
-        self.M -= self.lr / self.t**0.75 * delta_M
-        self.bias -= self.lr / self.t**0.75 * delta_bias
-
-        # 3. Ensure norm is of correct size
-        norm = np.linalg.norm(self.M)
-        if(self.project and norm > (1-self.delta)):
-            self.M *= (1-self.delta) / norm
-            
-        # 4. Get new epsilon for M
-        self.eps = jax.ops.index_update(self.eps, 0, self._generate_uniform(
-                    shape = (self.H, self.m, self.n), norm = np.sqrt(1 - np.linalg.norm(self.eps[1:])**2)))
-        self.eps = np.roll(self.eps, -1, axis = 0)
-
-        # 5. Get new epsilon for bias
-        self.eps_bias = jax.ops.index_update(self.eps_bias, 0, self._generate_uniform(
-                    shape = (self.m, 1), norm = np.sqrt(1 - np.linalg.norm(self.eps_bias[1:])**2)))
-        self.eps_bias = np.roll(self.eps_bias, -1, axis = 0)
+        self.K = LQR(A, B).K if K is None else np.asarray(K)
+        self.M = np.zeros((H, self.m, self.n))
+        self.bias = np.zeros((self.m, 1))
+        self.d = self.M.size + (self.m if include_bias else 0)
+        self.eps = np.zeros((self.HH,) + self.M.shape)
+        self.eps_bias = np.zeros((self.HH,) + self.bias.shape)
+        self._delayed = np.zeros((self.HH - 1, self.d))
 
     def get_action(self, x):
-        # 1. Get new noise
-        self.w = jax.ops.index_update(self.w, 0, x - self.A @ self.x - self.B @ self.u)
-        self.w = np.roll(self.w, -1, axis = 0)
+        self._observe(x, self)
+        # Each decision has its own independent unit vector, even during
+        # warmup. Normalizing an entire history changes the estimator.
+        direction = sample_direction(generate_key(), self.d)
+        eps = direction[:self.M.size].reshape(self.M.shape)
+        self.eps = np.concatenate((self.eps[1:], eps[None]))
+        self.u = -self.K @ self.x + np.tensordot(
+            self.M + self.delta * eps, self.w[-self.H:], axes=([0, 2], [0, 1]))
+        if self.include_bias:
+            eps_bias = direction[self.M.size:].reshape(self.bias.shape)
+            self.eps_bias = np.concatenate((self.eps_bias[1:], eps_bias[None]))
+            self.u += self.bias + self.delta * eps_bias
+        return self._action_shape(x)
 
-        # 5. Update x
-        self.x = x
-
-        # 6. Update t
-        self.t = self.t + 1
-
-        # 3. Compute and return new action
-        self.u = -self.K @ x + np.tensordot(self.M + self.delta * self.eps[-1], self.w[-self.H:], \
-            axes = ([0, 2], [0, 1])) +  self.include_bias * (self.bias + self.delta * self.eps_bias[-1])
-
-        return self.u
+    def update(self, cost):
+        """Use the observed scalar cost, applying gradients HH-1 rounds late."""
+        if self.t == 0:
+            raise ValueError("Call get_action before update")
+        params = self.M.ravel()
+        directions = self.eps.reshape(self.HH, -1)
+        if self.include_bias:
+            params = np.concatenate((params, self.bias.ravel()))
+            directions = np.concatenate((directions, self.eps_bias[:, :, 0]), axis=1)
+        params, self._delayed = bandit_update(
+            params, directions, self._delayed, np.asarray(cost).reshape(()),
+            self.t - 1, self.lr, self.delta, self.project)
+        self.M = params[:self.M.size].reshape(self.M.shape)
+        if self.include_bias:
+            self.bias = params[self.M.size:].reshape(self.bias.shape)

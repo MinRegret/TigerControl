@@ -1,100 +1,97 @@
-"""
-Test for PyBullet pendulum environment
-"""
+"""Headless checks and the original three-state swing-up experiment."""
+
+import argparse
 import time
-import tigercontrol
-from research.controllers.ilqr_pendulum_3_state import ILQR_3_State as ilqr_3_state
-import jax.numpy as np
-from research.environments.pendulum_3_state import Pendulum_3_State 
 
-# cartpole test
-def test_pendulum(verbose=False):
-    environment = Pendulum_3_State()
-    #L = lambda x, u: 1. - x[1] # 1 - cos(theta), where theta=0 is the goal (pendulum pointing up)
-    # L = lambda x, u: x[0]**2
+import jax
+import jax.numpy as jnp
+import numpy as np
 
-    # C_x, C_u = np.diag(np.array([0.1, 0.0, 0.0, 0.0])), np.diag(np.array([0.1]))
-    # L = lambda x, u: x.T @ C_x @ x + u.T @ C_u @ u
+from research.controllers.ilqr_pendulum_3_state import ILQR_3_State
+from research.environments.pendulum_3_state import Pendulum_3_State
 
-    dim_x, dim_u = 3, 1
-    obs = environment.reset()
 
-    T = 300 # horizon
-    threshold = 0.000001
-    lamb = 1.0
-    max_iterations = 200
-
-    controller = ilqr_3_state()
-    controller.initialize(environment, max_iterations, lamb, threshold)
-    print("initial obs:" + str(controller.reduce_state(obs)))
-
-    if verbose:
-        print("Running iLQR...")
-    u, pos_0, u_0 = controller.plan(obs, T)
-    print(u)
-    pos = 0
-    for i in range(len(u)):
-        if u[i][0] > 0:
-            pos += 1
-    print("pos = " + str(pos))
-    print("neg = " + str(T-pos))
-    print("pos_0 = " + str(pos_0))
-    print("neg_0 = " + str(T-pos_0))
-    print("u_norm = " + str(np.linalg.norm(u)))
-    print("u_0_norm = " + str(np.linalg.norm(u_0)))
-    print("sum(u) = " + str(np.sum(u)))
-    print("sum(u_0) = " + str(np.sum(u_0)))
-
-    total_cost = 0
-    #print("u: " + str([float(u_t) for u_t in u]))
-    index = 0
-    for t in range(10*T):
-        # print("---------------------------------------")
-        # print("t:" + str(t))
-        # print("obs: " + str(obs))
-        if verbose: 
-            environment.render()
-            time.sleep(1. / 30.)
-        obs, cost, done = environment.step(u[index])
-        # total_cost += cost
-        index += 1
-        '''
+def simulate(env, controller, actions, render=False):
+    states = [env.reset()]
+    total = 0.0
+    for action in actions:
+        if render:
+            env.render()
+            time.sleep(1.0 / 30)
+        state, cost, done = env.step(action)
+        states.append(state)
+        total += float(cost)
         if done:
-            if verbose:
-                print("lasted {} time steps".format(t+1))
-            obs = environment.initialize()
-        '''
-        if done or index == T:
-            if verbose:
-                print("recomputing u...")
+            raise RuntimeError("Unexpected early termination")
+    total += float(env.get_terminal_loss()(states[-1], jnp.zeros(1)))
+    np.testing.assert_allclose(total, controller.total_cost(states, actions), rtol=1e-5)
+    return total
 
-                # print(total_cost)
-            environment.close()
-            obs = environment.reset()
-            print("initial obs:" + str(controller.reduce_state(obs)))
 
-            controller.initialize(environment, max_iterations, lamb, threshold)
-            u, pos_0, u_0 = controller.plan(obs, T)
-            pos = 0
-            for i in range(len(u)):
-                if u[i][0] > 0:
-                    pos += 1
-            print(u)
-            print("pos = " + str(pos))
-            print("neg = " + str(T-pos))
-            print("pos_0 = " + str(pos_0))
-            print("neg_0 = " + str(T-pos_0))
-            print("u_norm_2 = " + str(np.linalg.norm(u)))
-            print("u_0_norm_2 = " + str(np.linalg.norm(u_0)))
-            print("sum(u) = " + str(np.sum(u)))
-            print("sum(u_0) = " + str(np.sum(u_0)))
+def test_pendulum():
+    env = Pendulum_3_State()
+    controller = ILQR_3_State()
+    controller.initialize(env, max_iterations=6, lamb=1.0, threshold=1e-6)
+    x = env.reset()
+    actions, positives, initial = controller.plan(x, 40, key=jax.random.PRNGKey(3))
+    np.testing.assert_array_equal(env.get_state(), x)
+    assert actions.shape == initial.shape == (40, 1)
+    assert positives == np.count_nonzero(initial > 0)
+    assert np.isfinite(actions).all()
+    assert simulate(env, controller, actions) < simulate(env, controller, initial)
 
-            total_cost = 0
-            index = 0
 
-    environment.close()
-    print("test_pendulum passed")
+def test_pendulum_dynamics_uses_physical_parameters():
+    env = Pendulum_3_State(m=3, l=2, g=8, dt=0.1, min_bounds=-2, max_bounds=2)
+    x = jnp.array([1.0, 0.0, 0.5])
+    u = jnp.array([0.2])
+    # Uniform rod. Gravity acts on its center of mass with inertia m*l²/3.
+    torque = 2 * np.tanh(0.2)
+    speed = 0.5 + 0.1 * (1.5 * 8 / 2 + 3 * torque / (3 * 2**2))
+    expected = [np.cos(0.05), -np.sin(0.05), speed]
+    np.testing.assert_allclose(env.dynamics(x, u), expected, atol=2e-7)
+
+
+def test_pendulum_rollout_keeps_terminal_and_final_stage_separate():
+    env = Pendulum_3_State()
+    x = env.reset()
+    inputs = iter([0.1, 0.2, -0.3])
+    result = env.rollout(
+        lambda _: jnp.array([next(inputs)]), 3,
+        dynamics_grad=True, loss_grad=True, loss_hessian=True,
+    )
+    assert result["x"].shape == (4, 3)
+    assert result["dynamics_grad"].shape == (3, 3, 4)
+    np.testing.assert_allclose(result["u"][:, 0], [0.1, 0.2, -0.3])
+    np.testing.assert_allclose(result["loss_grad"][-1, -1], -0.06)
+    np.testing.assert_allclose(result["loss_hessian"][-1], np.diag([0, 2, 0, 0.2]))
+    np.testing.assert_allclose(result["terminal_loss_hessian"], np.diag([0, 200, 200, 0]))
+    np.testing.assert_array_equal(env.get_state(), x)
+
+
+def run_experiment(T=300, episodes=10, max_iterations=200, render=False):
+    env = Pendulum_3_State()
+    controller = ILQR_3_State()
+    controller.initialize(env, max_iterations=max_iterations, lamb=1.0, threshold=1e-6)
+    try:
+        for episode in range(episodes):
+            actions, positives, initial = controller.plan(env.reset(), T)
+            before = simulate(env, controller, initial)
+            after = simulate(env, controller, actions, render)
+            print(f"Episode {episode + 1}    cost {before:.5f} -> {after:.5f}")
+            for label, u, count in (("initial", initial, positives),
+                                    ("planned", actions, np.count_nonzero(actions > 0))):
+                print(f"{label}    positive {count}    nonpositive {T - count}    "
+                      f"norm {np.linalg.norm(u):.5f}    sum {np.sum(u):.5f}")
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":
-    test_pendulum(verbose=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--render", action="store_true")
+    parser.add_argument("--horizon", type=int, default=300)
+    parser.add_argument("--episodes", type=int, default=10)
+    parser.add_argument("--iterations", type=int, default=200)
+    args = parser.parse_args()
+    run_experiment(args.horizon, args.episodes, args.iterations, args.render)

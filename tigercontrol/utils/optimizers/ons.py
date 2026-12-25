@@ -19,19 +19,25 @@ class ONS(Optimizer):
     Online newton step algorithm.
     """
 
-    def __init__(self, learning_rate=1.0, eps=0.0001, max_norm=True, project=False):
+    def __init__(self, learning_rate=1.0, eps=0.0001, max_norm=True, project=False, radius=1.0):
         self.lr = learning_rate
         self.eps = eps
-        self.original_max_norm = max_norm
+        if eps <= 0 or radius <= 0:
+            raise ValueError("eps and radius must be positive")
+        self.max_norm = max_norm
+        self.radius = radius
         self.project = project
         self.A, self.Ainv = None, None
         self.numpyify = lambda m: onp.array(m).astype(onp.double) # maps jax.numpy to regular numpy
 
-        @jit # partial update step for every matrix in controller weights list
+        # Small regularization makes the first Sherman-Morrison correction
+        # nearly cancel Ainv. Keep both matrices in double precision even
+        # when JAX uses its default float32 dtype.
         def partial_update(A, Ainv, grad, w):
-            A = A + np.outer(grad, grad)
+            grad = onp.asarray(grad, dtype=onp.float64)
+            A = A + onp.outer(grad, grad)
             inv_grad = Ainv @ grad
-            Ainv = Ainv - np.outer(inv_grad, inv_grad) / (1 + grad.T @ Ainv @ grad)
+            Ainv = Ainv - onp.outer(inv_grad, inv_grad) / (1 + grad.T @ Ainv @ grad)
             new_grad = np.reshape(Ainv @ grad, w.shape)
             return A, Ainv, new_grad
         self.partial_update = partial_update
@@ -61,9 +67,7 @@ class ONS(Optimizer):
         Description: Updates parameters based on correct value, loss and learning rate.
         Args:
             params (list/numpy.ndarray): Parameters of controller pred controller
-            x (float): input to controller
-            y (float): true label
-            loss (function): loss function. defaults to input value.
+            grad: gradient matching the parameter shapes.
         Returns:
             Updated parameters in same shape as input
         """
@@ -79,15 +83,15 @@ class ONS(Optimizer):
 
         # initialize A
         if self.A is None:
-            self.A = [np.eye(dw.shape[0]) * self.eps for dw in flat_grad]
-            self.Ainv = [np.eye(dw.shape[0]) * (1 / self.eps) for dw in flat_grad]
+            self.A = [onp.eye(dw.shape[0], dtype=onp.float64) * self.eps for dw in flat_grad]
+            self.Ainv = [onp.eye(dw.shape[0], dtype=onp.float64) * (1 / self.eps) for dw in flat_grad]
 
         # compute max norm and normalize accordingly
         eta = self.lr
-        if(self.max_norm):                     
-            self.max_norm = np.maximum(self.max_norm, np.linalg.norm([self.general_norm(dw) for dw in flat_grad]))
+        if(self.max_norm):
+            self.max_norm = np.maximum(self.max_norm, np.sqrt(sum(np.sum(dw ** 2) for dw in flat_grad)))
             eta = eta * self.max_norm
-            
+
         # partial_update automatically reshapes flat_grad into correct params shape
         new_values = [self.partial_update(A, Ainv, g, w) for (A, Ainv, g, w) in zip(self.A, self.Ainv, flat_grad, params)]
         self.A, self.Ainv, new_grad = list(map(list, zip(*new_values)))
@@ -95,8 +99,7 @@ class ONS(Optimizer):
         new_params = [w - eta * dw for (w, dw) in zip(params, new_grad)]
 
         if self.project:
-            self.min_radius = np.maximum(self.min_radius, self.general_norm(y))
-            norm = 5. * self.min_radius
+            norm = self.radius
             new_params = [self.norm_project(p, A, norm) for (p, A) in zip(new_params, self.A)]
 
         return new_params if is_list else new_params[0]

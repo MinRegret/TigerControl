@@ -1,88 +1,61 @@
-""" let's see if bandit optimization works! """
+"""BCO with memory, Algorithm 1 of Gradu, Hallman and Hazan (NeurIPS 2020)."""
 
-import sys
-import os
-import time
+from collections import deque
 
-import jax 
-import jax.numpy as np
-import jax.random as random
+import jax
+import jax.numpy as jnp
+from jax import random
+
+from tigercontrol.controllers.bpc import sample_direction
 from tigercontrol.utils import generate_key
 
 
 class BanditMemory:
+    """Optimize losses on the last H perturbed decisions.
+
+    x_init is a chronological (H, d) history. For the paper's initialization,
+    repeat one starting point H times. The first step evaluates round H.
+    Use a fixed perturbation radius and learning rate initial_lr / t**0.75.
+    If magnitude is supplied, K is a ball containing the unit ball.
+    """
+
     def __init__(self, x_init, d, H, f=None, delta=0.1, initial_lr=0.1, magnitude=None):
-        """
-        Description: implementation of the algorithm Online Bandit Optimization 
-            with Memory.
-        Args:
-            x_init: the first value of x in K, convex set (not defineable here)
-                note: is there any way to define K: the convex set?
-            d: dimension of x_t (MUST BE SPECIFIED)
-            H: memory of loss functions (MUST BE SPECIFIED)
-            f: optional loss function fixed for all iterations
-            delta: perturbation constant
-            initial_lr: the initial learning rate (diminishes by T^(-3/4))
-            magnitude: optional bound on norm (projected down if not None)
-        """
-        assert x_init.shape == (H, d), "x_init has invalid shape {}".format(x_init.shape)
-        assert 0 < delta and delta < 1, "invalid delta"
-        assert 0 < initial_lr, "invalid learning rate"
-        self.x = x_init # x[0] is the oldest prediction, x[-1] the newest!
-        self.d = d
-        self.H = H
-        self.f = f
-        self.delta = delta
-        self.initial_lr = initial_lr
-        self.magnitude = magnitude
-        self.t = 0 # time
+        x_init = jnp.asarray(x_init)
+        if min(H, d) < 1 or x_init.shape != (H, d):
+            raise ValueError("x_init must have shape (H, d) with positive H and d")
+        if not 0 < delta < 1 or initial_lr <= 0:
+            raise ValueError("Expected 0 < delta < 1 and a positive learning rate")
+        if magnitude is not None and magnitude < 1:
+            raise ValueError("The decision ball must contain the unit ball")
+        self.d, self.H, self.f = d, H, f
+        self.delta, self.initial_lr, self.magnitude = delta, initial_lr, magnitude
+        self.t = H - 1
+        self.x = self._project(x_init)
+        self.u = jax.vmap(lambda key: sample_direction(key, d))(random.split(generate_key(), H))
+        self._delay = deque([jnp.zeros(d)] * (H - 1))
 
-        @jax.jit
-        def _update(v, v_new):
-            v = np.roll(v, -self.d)
-            v = jax.ops.index_update(v, -1, v_new)
-            return v
-        self._update = _update
+    def _project(self, point):
+        if self.magnitude is None:
+            return point
+        radius = (1 - self.delta) * self.magnitude
+        norms = jnp.linalg.norm(point, axis=-1, keepdims=True)
+        return point * (radius / jnp.maximum(radius, norms))
 
-        def _generate_uniform(d, norm=1.0):
-            v = random.normal(generate_key(), shape=(d,))
-            v = norm * v / np.linalg.norm(v)
-            return v
-        self._generate_uniform = _generate_uniform
-
-        self.u = self._generate_uniform(self.d * self.H).reshape(H, d)
-
-    def step(self, f_t=None): 
-        """
-        Description: perform one gradient estimate update step with respect to x, return loss
-        Args:
-            f_t: loss function with memory
-        """
-        if (f_t == None and self.f == None) or (f_t and self.f):
-            raise Exception("loss function not properly specified!")
+    def step(self, f_t=None):
+        """Return the next center, the played point and the observed loss."""
+        if (f_t is None) == (self.f is None):
+            raise ValueError("Supply a loss at initialization or at each step")
+        f = self.f if f_t is None else f_t
+        history = self.x + self.delta * self.u
+        loss = jnp.asarray(f(history)).reshape(())
         self.t += 1
-
-        # update u
-        new_u_norm = np.sqrt(1 - np.linalg.norm(self.u[1:])**2)
-        self.u = self._update(self.u, self._generate_uniform(self.d, new_u_norm))
-
-        # predict perturbed y = x + delta u
-        delta_t = self.delta / self.t**0.25 # delta = O(T^(-1/4)) approximation
-        y_t = self.x[-1] + delta_t * self.u[-1]
-        y_t_hist = self.x + delta_t * self.u # history (y_t-H+1, ..., y_t)
-        f = f_t if f_t else self.f
-        loss_t = f(y_t_hist)
-
-        # estimate gradient and perform update step
-        g_t = (self.d * self.H / delta_t) * loss_t * np.sum(self.u, axis=0)
-        lr = self.initial_lr / self.t**0.75 # eta_t = O(t^(-3/4))
-        x_t = self.x[-1] - lr * g_t
-        #x_t = self.x[-1] - self.initial_lr * g_t # fixed lr works better?
-        if self.magnitude and np.linalg.norm(x_t) > self.magnitude:
-            x_t = self.magnitude * x_t / np.linalg.norm(x_t)
-        self.x = self._update(self.x, x_t)
-
-        return x_t, y_t, loss_t
-
-
-
+        # Each round samples one independent direction on the d-sphere.
+        # The estimate from round t is applied H-1 rounds later.
+        estimate = (self.d / self.delta) * loss * self.u.sum(axis=0)
+        self._delay.append(estimate)
+        lr = self.initial_lr / self.t**0.75
+        next_x = self._project(self.x[-1] - lr * self._delay.popleft())
+        next_u = sample_direction(generate_key(), self.d)
+        self.x = jnp.concatenate((self.x[1:], next_x[None]))
+        self.u = jnp.concatenate((self.u[1:], next_u[None]))
+        return next_x, history[-1], loss

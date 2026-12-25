@@ -1,38 +1,10 @@
-import tigercontrol
-from tigercontrol.utils.optimizers.adagrad import Adagrad
-from tigercontrol.utils.optimizers.losses import mse
-import matplotlib.pyplot as plt
-
-def test_adagrad(show=False):
-
-    environment = tigercontrol.environment('LDS')
-    x = environment.reset(p=2,q=0)
-
-    controller = tigercontrol.controllers('LSTM')
-    controller.initialize(n=1, m=1, l=3, h=10, optimizer=Adagrad) # initialize with class
-    controller.predict(1.0) # call controllers to verify it works
-    controller.update(1.0)
-
-    optimizer = Adagrad(learning_rate=0.1)
-    controller = tigercontrol.controllers('LSTM')
-    controller.initialize(n=1, m=1, l=3, h=10, optimizer=optimizer) # reinitialize with instance
-
-    loss = []
-    for t in range(1000):
-        y_pred = controller.predict(x)
-        y_true = environment.step()
-        loss.append(mse(y_pred, y_true))
-        controller.update(y_true)
-        x = y_true
-
-    if show:
-        plt.plot(loss)
-        plt.show(block=False)
-        plt.pause(3)
-        plt.close()
-    print("test_adagrad passed")
+import numpy as np
+import jax.numpy as jnp
+from tigercontrol.utils.optimizers import Adagrad
 
 
-
-if __name__ == "__main__":
-    test_adagrad(show=True)
+def test_adagrad():
+    opt = Adagrad(learning_rate=.2, max_norm=False)
+    p, g = jnp.zeros(2), jnp.array([0., -2.])
+    p = opt.update(opt.update(p, g), g)
+    np.testing.assert_allclose(p, [0, .4/np.sqrt(4.001) + .4/np.sqrt(8.001)], atol=1e-6)

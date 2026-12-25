@@ -1,153 +1,155 @@
-"""
-Linear dynamical system base class
-"""
+"""Linear dynamical systems with optional process and observation noise."""
 
-import jax
+from inspect import signature
+
 import jax.numpy as np
 import jax.random as random
-import tigercontrol
+
 from tigercontrol.utils import generate_key
 from tigercontrol.environments import Environment
 
 
+def quadratic_loss(x, u):
+    return x @ x + u @ u
+
+
+def _noise_vector(value, dim):
+    """Allow scalar disturbances as well as flat and column vectors."""
+    return np.broadcast_to(np.asarray(value).reshape(-1), (dim,))
+
+
 class LDS(Environment):
+    """Simulate x_{t+1} = A x_t + B u_t + w_t.
+
+    With partial observations, reset returns C x_0 + v_0 and each step
+    returns C x_{t+1} + D u_t + v_{t+1}. D defaults to zero. The nominal
+    transition and derivatives always operate on the full state.
+
+    Supply exact A, B, C, D matrices via system_params. Unspecified A, B,
+    C are sampled independently and scaled to spectral norm one. Disturbances
+    are zero by default, 'normal', 'uniform' in [-1, 1], or callable. Supported
+    callbacks take (), (x, u), or (n, x, u, w, t), where w is the previous
+    unscaled process noise and t counts transitions starting at one. Return a
+    scalar or vector for w, or (w, v) for partial observations. A partial
+    reset samples v at t=0 with zero action and ignores the process sample.
     """
-    Description: The base, master LDS class that all other LDS subenvironments inherit. 
-        Simulates a linear dynamical system with a lot of flexibility and variety in
-        terms of hyperparameter choices.
-    """
-    def __init__(self, n=3, m=2, d = None, partially_observable = False, noise_distribution=None, \
-        noise_magnitude=1.0, system_params = {}, initial_state = None):
-        """
-        Description: Randomly initialize the hidden dynamics of the system.
-        Args:
-            n (int): State dimension.
-            m (int): control dimension.
-            d (int): Observation dimension. (Note: MUST specify partially_observable=True for d to be used!)
-            partially_observable (bool): whether to project x to y
-            noise_distribution (None, string, func): if None then no noise. Valid strings include ['normal', 'uniform']. 
-                Valid noise functions must map inputs n (x dim), x (state), u (action), w (previous noise), and t (current time)
-                to either a scalar or an n-dimensional vector of real values.
-            noise magnitude (float): magnitude of noise
-            params (dict): specify A, B, C, and D matrices in system dynamics
-            initial_state (None, vector): initial x. If None then randomly initialized
-        Returns:
-            The first value in the time-series
-        """
-        self.initialized = True
-        self.T = 0
-        self.n, self.m, self.d = n, m, d
+
+    def __init__(self, n=3, m=2, d=None, partially_observable=False,
+                 noise_distribution=None, noise_magnitude=1., system_params=None,
+                 initial_state=None, loss=quadratic_loss):
+        super().__init__()
+        params = {} if system_params is None else system_params
+        if d is not None and not partially_observable:
+            raise ValueError("d requires partially_observable=True")
+        if partially_observable and d is None:
+            d = next((len(params[k]) for k in ('C', 'D') if k in params), n)
+        if n <= 0 or m <= 0 or (d is not None and d <= 0):
+            raise ValueError("State, action and observation dimensions must be positive")
+
+        def matrix(name, shape):
+            if name in params:
+                value = np.asarray(params[name])
+                if value.shape != shape:
+                    raise ValueError(f"{name} must have shape {shape}, got {value.shape}")
+                return value
+            if name == 'D':
+                return np.zeros(shape)
+            value = random.normal(generate_key(), shape)
+            return value / np.linalg.norm(value, ord=2)
+
+        self.A = matrix('A', (n, n))
+        self.B = matrix('B', (n, m))
+        self._configure(n, m, lambda x, u: self.A @ x + self.B @ u, loss)
+        self.d = d
+        self.partially_observable = partially_observable
+        if partially_observable:
+            self.C = matrix('C', (d, n))
+            self.D = matrix('D', (d, m))
+            self.observation_space = (d,)
+
+        if initial_state is None:
+            initial_state = random.normal(generate_key(), (n,))
+        self._initial_state = np.asarray(initial_state).reshape(n)
+        self.x = self._initial_state
         self.noise_magnitude = noise_magnitude
-        params = system_params.copy() # avoid overwriting system_params input dict
+        self.T = 0
+        self.prev_noise = np.zeros(self.n)
+        self.noise = self._make_noise(noise_distribution)
 
-        if d != None: # d may only be specified in a partially observable system
-            assert partially_observable
+    def initialize(self, n, m, noise_distribution=None, noise_magnitude=1.,
+                   A=None, B=None, initial_state=None, **kwargs):
+        """Reinitialize using the interface in the original LDS tutorials."""
+        params = dict(kwargs.pop('system_params', {}))
+        if A is not None:
+            params['A'] = A
+        if B is not None:
+            params['B'] = B
+        self.__init__(n, m, noise_distribution=noise_distribution, noise_magnitude=noise_magnitude,
+                      system_params=params, initial_state=initial_state, **kwargs)
+        return self.reset()
 
-        # random normal helper function
-        gaussian = lambda dims: random.normal(generate_key(), shape=dims)
+    @property
+    def x(self):
+        return self._state
 
-        # determine the noise function to use, allowing for conditioning on x, u, previous noise, and current t
-        if (noise_distribution == None):           # case no noise
-            if partially_observable:
-                self.noise = lambda x, u: (0.0, 0.0)
-            else:
-                self.noise = lambda x, u: 0.0
-        elif (noise_distribution == 'normal'):   # case normal distribution
-            if partially_observable:
-                self.noise = lambda x, u: (gaussian((n,)), gaussian((d,)))
-            else:
-                self.noise = lambda x, u: gaussian((n,))
-        elif (noise_distribution == 'uniform'): # case uniform distribution
-            if partially_observable:
-                self.noise = lambda x, u: (random.uniform(generate_key(), shape=(n,), minval=-1, maxval=1), \
-                    random.uniform(generate_key(), shape=(d,), minval=-1, maxval=1))
-            else:
-                self.noise = lambda x, u: random.uniform(generate_key(), shape=(n,), minval=-1, maxval=1)
-        else: # case custom function
-            assert callable(noise_distribution), "noise_distribution not valid input" # assert input is callable
-            from inspect import getargspec
-            arg_sub = getargspec(noise_distribution).args # retrieve all parameters taken by provided function
-            # for arg in arg_sub:
-            #    assert arg in ['n', 'x', 'u', 'w', 't'], "noise_distribution takes invalid input"
-            assert len(arg_sub) == 0 or len(arg_sub) == 2
-            # noise_args = {'x': x, 'u': u}
-            # arg_dict = {k:v for k,v in noise_args.items() if k in arg_sub}
-            if len(arg_sub) == 0:
-                self.noise = lambda x, u: noise_distribution()
-            else:
-                self.noise = lambda x, u: noise_distribution(x,u)
+    @x.setter
+    def x(self, value):
+        self._state = value
 
-        # helper function that generates a random matrix with given dimensions
-        for matrix, shape in {'A':(n, n), 'B':(n, m), 'C':(d, n), 'D':(d, m)}.items():
-            if matrix not in params: 
-                if (d == None) and (matrix == 'C' or matrix == 'D'): continue
-                params[matrix] = gaussian(shape)
-            else:
-                assert params[matrix].shape == shape # check input has valid shape
-        normalize = lambda M, k: k * M / np.linalg.norm(M, ord=2) # scale largest eigenvalue to k
-        self.A = normalize(params['A'], 1.0)
-        self.B = normalize(params['B'], 1.0)
-        if partially_observable:
-            self.C = normalize(params['C'], 1.0)
-            self.D = normalize(params['D'], 1.0)
-
-        # initial state
-        self.x = gaussian((n,)) if initial_state is None else initial_state
-
-        # different dynamics depending on whether the system is fully observable or not
-        if partially_observable:
-            def _step(x, u, eps):
-                eps_x, eps_y = eps
-                next_x = np.dot(self.A, x) + np.dot(self.B, u) + self.noise_magnitude * eps_x
-                y = np.dot(self.C, next_x) + np.dot(self.D, u) + self.noise_magnitude * eps_y
-                return (next_x, y)
-            self._step = jax.jit(_step)
+    def _make_noise(self, distribution):
+        if callable(distribution):
+            sig = signature(distribution)
+            for count in (5, 2, 0):
+                try:
+                    sig.bind(*([None] * count))
+                except TypeError:
+                    continue
+                if count == 5:
+                    return lambda x, u: distribution(self.n, x, u, self.prev_noise, self.T)
+                if count == 2:
+                    return distribution
+                return lambda x, u: distribution()
+            raise ValueError("Expected noise function of (), (x, u), or (n, x, u, w, t)")
+        if distribution is None:
+            return lambda x, u: 0.
+        if distribution == 'normal':
+            def sample(dim):
+                return random.normal(generate_key(), (dim,))
+        elif distribution == 'uniform':
+            def sample(dim):
+                return random.uniform(generate_key(), (dim,), minval=-1., maxval=1.)
         else:
-            def _step(x, u, eps):
-                eps_x = eps
-                next_x = np.dot(self.A, x) + np.dot(self.B, u) + self.noise_magnitude * eps_x
-                return (next_x, next_x)
-            self._step = jax.jit(_step)
+            raise ValueError("Unknown noise distribution")
+        if self.partially_observable:
+            return lambda x, u: (sample(self.n), sample(self.d))
+        return lambda x, u: sample(self.n)
 
-        if partially_observable: # return partially observable state
-            u, w = np.zeros(m), np.zeros(d)
-            # self.prev_noise = self.noise(n, self.x, u, w, self.T)
-            self.prev_noise = self.noise(self.x, u)
-            y = np.dot(self.C, self.x) + np.dot(self.D, u) + self.noise_magnitude * self.prev_noise[1] # (state_noise, obs_noise)
-            return y
-        self.prev_noise = np.zeros(n)
-
-    def get_state_dim(self):
-        return self.n
-
-    def get_action_dim(self):
-        return self.m
+    def _disturbances(self, u):
+        noise = self.noise(self.x, u)
+        if self.partially_observable and isinstance(noise, tuple):
+            w, v = noise
+            return _noise_vector(w, self.n), _noise_vector(v, self.d)
+        return _noise_vector(noise, self.n), 0.
 
     def reset(self):
-        return self.x # return true current state
+        self.T = 0
+        self.x = self._initial_state
+        self.prev_noise = np.zeros(self.n)
+        if self.partially_observable:
+            _, v = self._disturbances(np.zeros(self.m))
+            return self.C @ self.x + self.noise_magnitude * v
+        return self.x
 
     def step(self, u):
-        """
-        Description: Moves the system dynamics one time-step forward.
-        Args:
-            u (numpy.ndarray): control input, an n-dimensional real-valued vector.
-        Returns:
-            A new observation from the LDS.
-        """
-        assert self.initialized
+        u = np.asarray(u).reshape(self.m)
         self.T += 1
-        # self.prev_noise = self.noise(self.n, self.x, u, self.prev_noise, self.T) # change to x,u only
-        self.prev_noise = self.noise(self.x, u)
-        self.x, y = self._step(self.x, u, self.prev_noise)
-        return y # even in fully observable case, y = self.x
+        w, v = self._disturbances(u)
+        self.prev_noise = w
+        self.x = self._dynamics(self.x, u) + self.noise_magnitude * w
+        if self.partially_observable:
+            return self.C @ self.x + self.D @ u + self.noise_magnitude * v
+        return self.x
 
     def hidden(self):
-        """
-        Description: Return the hidden state of the system.
-        Args:
-            None
-        Returns:
-            h: The hidden state of the LDS.
-        """
-        assert self.initialized
+        """Return the full state, including under partial observation."""
         return self.x

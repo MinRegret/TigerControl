@@ -1,0 +1,11 @@
+# Linux CPU environment, Python 3.12
+jax[cpu]==0.4.38
+jaxlib==0.4.38
+numpy==1.26.4
+scipy==1.13.1
+matplotlib==3.9.4
+pandas==2.2.3
+cvxopt==1.3.2
+pytest==8.3.5
+nbformat==5.10.4
+ipython==8.32.0

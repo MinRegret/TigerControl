@@ -1,41 +1,62 @@
-# Environment class
-# Author: John Hallman
+"""Common interface for differentiable control environments."""
 
-from tigercontrol import error
-import inspect
 import jax
-import jax.numpy as np
+import jax.numpy as jnp
 
-# class for online control tests
-class Environment(object):
+
+def angle_normalize(angle):
+    """Wrap an angle in radians to [-pi, pi], including multiple revolutions."""
+    return jnp.arctan2(jnp.sin(angle), jnp.cos(angle))
+
+
+class Environment:
     def __init__(self):
         self.initialized = False
-        self.n = None
-        self.m = None
-        self._dynamics = None
-        self._state = None
-        self._dynamics_jacobian = None
-        self._loss = None
-        self._loss_grad = None
-        self._loss_hessian = None
+        self.n = self.m = None
+        self._dynamics = self._dynamics_jacobian = None
+        self._loss = self._loss_grad = self._loss_hessian = None
+        self._terminal_loss = self._state = self.viewer = None
+
+    def _configure(self, n, m, dynamics, loss=None):
+        """Use the joint coordinate order [x, u] for all derivatives.
+
+        The linearization in Hazan's control text (ch. 4) is [df/dx, df/du].
+        Differentiate the same transition used in step, with no sampled noise.
+        """
+        self.n, self.m = n, m
+        self.observation_space, self.action_space = (n,), (m,)
+
+        def flat(function):
+            def evaluate(x, u):
+                x = jnp.asarray(x).reshape(n)
+                u = jnp.asarray(u).reshape(m)
+                return function(x, u)
+            return jax.jit(evaluate)
+
+        def derivative(function, transform):
+            # Differentiate with respect to a single vector so mixed partials
+            # and the blocks for single-input systems retain their dimensions.
+            evaluate = transform(lambda z: function(z[:n], z[n:]))
+            return flat(lambda x, u: evaluate(jnp.concatenate((x, u)) * 1.0))
+
+        self._dynamics = flat(dynamics)
+        self._dynamics_jacobian = derivative(dynamics, jax.jacfwd)
+        if loss is not None:
+            def scalar_loss(x, u):
+                return jnp.asarray(loss(x, u)).reshape(())
+
+            self._loss = flat(scalar_loss)
+            self._loss_grad = derivative(scalar_loss, jax.grad)
+            self._loss_hessian = derivative(scalar_loss, jax.hessian)
+        self.initialized = True
+
     def reset(self):
-        ''' Description: reset environment to state at time 0, return state. '''
+        """Reset to time zero and return the initial observation."""
         raise NotImplementedError
 
-    def step(self, **kwargs):
-        ''' Description: run one timestep of the environment's dynamics. '''
+    def step(self, action):
+        """Advance the environment by one time step."""
         raise NotImplementedError
-
-
-    def get_state_dim(self):
-        ''' Description: return dimension of the state. '''
-        return self.n
-        # raise NotImplementedError
-
-    def get_action_dim(self):
-        ''' Description: return dimension of action inputs. '''
-        return self.m
-        # raise NotImplementedError
 
     def get_state_dim(self):
         return self.n
@@ -49,6 +70,14 @@ class Environment(object):
     def get_state(self):
         return self._state
 
+    @property
+    def state(self):
+        return self._state
+
+    @state.setter
+    def state(self, value):
+        self._state = value
+
     def get_dynamics_jacobian(self):
         return self._dynamics_jacobian
 
@@ -61,66 +90,79 @@ class Environment(object):
     def get_loss_hessian(self):
         return self._loss_hessian
 
-    def rollout(self, baby_controller, T, dynamics_grad=False, loss_grad=False, loss_hessian=False):
-        """ Description: Roll out and return trajectory of given baby_controller. """
-        raise NotImplementedError
-
-    def get_loss(self):
-        return self._loss
-
     def get_terminal_loss(self):
         return self._terminal_loss
 
+    def rollout(self, controller, T, dynamics_grad=False, loss_grad=False, loss_hessian=False):
+        """Return T nominal (state, action) pairs without advancing the environment.
+
+        The controller receives the full state before each transition. A
+        stateful controller may update its own history during the rollout.
+        """
+        if T < 0:
+            raise ValueError("T must be nonnegative")
+        x = self.get_state()
+        if x is None:
+            raise RuntimeError("Call reset() before rollout()")
+        if (loss_grad or loss_hessian) and self._loss is None:
+            raise ValueError("Supply a stage loss to request loss derivatives")
+
+        act = getattr(controller, 'get_action', controller)
+        states, actions = [], []
+        for _ in range(T):
+            u = jnp.asarray(act(x)).reshape(self.m)
+            states.append(x)
+            actions.append(u)
+            x = self._dynamics(x, u)
+
+        states = jnp.stack(states) if T else jnp.empty((0, self.n))
+        actions = jnp.stack(actions) if T else jnp.empty((0, self.m))
+        result = {'x': states, 'u': actions}
+        if dynamics_grad:
+            result['dynamics_grad'] = jax.vmap(self._dynamics_jacobian)(states, actions)
+        if loss_grad:
+            result['loss_grad'] = jax.vmap(self._loss_grad)(states, actions)
+        if loss_hessian:
+            result['loss_hessian'] = jax.vmap(self._loss_hessian)(states, actions)
+        return result
+
+    def _render_frame(self, mode, draw, projection=None):
+        """Load Matplotlib only for rendering. Simulation can run headlessly."""
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        if mode not in ('human', 'rgb_array'):
+            raise ValueError("mode must be 'human' or 'rgb_array'")
+        if self.get_state() is None:
+            return None
+        if self.viewer is None:
+            self.viewer = plt.figure(figsize=(5, 5))
+            self._axes = self.viewer.add_subplot(projection=projection)
+        self._axes.clear()
+        if projection is None:
+            self._axes.set_aspect('equal')
+            self._axes.set_axis_off()
+        draw(self._axes, np.asarray(self.get_state()))
+        if mode == 'rgb_array':
+            from matplotlib.backends.backend_agg import FigureCanvasAgg
+            canvas = self.viewer.canvas
+            try:
+                pixels, (w, h) = FigureCanvasAgg(self.viewer).print_to_buffer()
+                return np.frombuffer(pixels, dtype=np.uint8).reshape(h, w, 4)[:, :, :3].copy()
+            finally:
+                self.viewer.set_canvas(canvas)
+        self.viewer.canvas.draw()
+        plt.show(block=False)
+        self.viewer.canvas.flush_events()
+
     def close(self):
-        ''' Description: closes the environment and returns used memory '''
-        pass
+        if self.viewer is not None:
+            import matplotlib.pyplot as plt
+            plt.close(self.viewer)
+            self.viewer = self._axes = None
 
     def __str__(self):
         return '<{} instance>'.format(type(self).__name__)
 
     def __repr__(self):
         return self.__str__()
-        
-""" # OLD CODE
-    def rollout(self, baby_controller, T, dynamics_grad=False, loss_grad=False, loss_hessian=False):
-        # Description: Roll out trajectory of given baby_controller.
-        request_grad = dynamics_grad or loss_grad or loss_hessian
-        if not hasattr(self, "compiled") and request_grad: # on first call, compile gradients
-            if '_dynamics' not in vars(self):
-                raise NotImplementedError("rollout not possible: no dynamics in {}".format(self))
-            if '_loss' not in vars(self):
-                raise NotImplementedError("rollout not possible: no loss in {}".format(self))
-            try:
-                # stack the jacobians of environment dynamics gradient
-                jacobian = jax.jacrev(self._dynamics, argnums=(0,1))
-                self._dynamics_jacobian = jax.jit(lambda x, u: np.hstack(jacobian(x, u)))
-                # stack the gradients of environment loss
-                loss_grad = jax.grad(self._loss, argnums=(0,1))
-                self._loss_grad = jax.jit(lambda x, u: np.hstack(loss_grad(x, u)))
-                # block the hessian of environment loss
-                block_hessian = lambda A: np.vstack([np.hstack([A[0][0], A[0][1]]), np.hstack([A[1][0], A[1][1]])])
-                hessian = jax.hessian(self._loss, argnums=(0,1))
-                self._loss_hessian = jax.jit(lambda x, u: block_hessian(hessian(x,u)))
-            except Exception as e:
-                print(e)
-                raise error.JAXCompilationError("jax.jit failed to compile environment dynamics or loss")
-            self.compiled = True
-
-        transcript = {'x': [], 'u': []} # return transcript
-        if dynamics_grad: transcript['dynamics_grad'] = [] # optional derivatives
-        if loss_grad: transcript['loss_grad'] = []
-        if loss_hessian: transcript['loss_hessian'] = []
-
-        x_origin, x = self._state, self._state
-        for t in range(T):
-            u = baby_controller.get_action(x)
-            transcript['x'].append(x)
-            transcript['u'].append(u)
-            if dynamics_grad: transcript['dynamics_grad'].append(self._dynamics_jacobian(x, u))
-            if loss_grad: transcript['loss_grad'].append(self._loss_grad(x, u))
-            if loss_hessian: transcript['loss_hessian'].append(self._loss_hessian(x, u))
-            x = self.step(u)[0] # move to next state
-        self._state = x_origin # return to original state
-        return transcript
-    """
-

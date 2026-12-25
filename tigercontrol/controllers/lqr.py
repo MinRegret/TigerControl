@@ -1,64 +1,38 @@
+"""Infinite-horizon discrete-time linear quadratic regulation."""
+
 import jax.numpy as np
 import numpy as onp
-import tigercontrol
-from tigercontrol.controllers import Controller
-from jax import grad,jit
-import jax.random as random
-from tigercontrol.utils import generate_key
-import jax
-from scipy.linalg import solve_discrete_are as dare
+from scipy.linalg import solve_discrete_are
+
+from tigercontrol.controllers.core import Controller
+
 
 class LQR(Controller):
+    """Apply u = -K x for stage costs x' Q x + u' R u."""
 
-    def __init__(self, A, B, Q = None, R = None):
-        """
-        Description: Initialize the infinite-time horizon LQR.
-        Args:
-            A, B (float/numpy.ndarray): system dynamics
-            Q, R (float/numpy.ndarray): cost matrices (i.e. cost = x^TQx + u^TRu)
-        """
-
-        n, m = B.shape # State & Action Dimensions
-
-        if(Q is None or type(Q)):
-            Q = onp.identity(n, dtype=np.float32)
-        if(R is None):
-            R = onp.identity(m, dtype=np.float32)
-
-        # solve the ricatti equation 
-        X = dare(A, B, Q, R)
-
-        #compute LQR gain
-        self.K = np.linalg.inv(B.T @ X @ B + R) @ (B.T @ X @ A)
+    def __init__(self, A, B, Q=None, R=None):
+        A, B = onp.asarray(A), onp.asarray(B)
+        self.n, self.m = B.shape
+        Q = onp.eye(self.n) if Q is None else onp.asarray(Q)
+        R = onp.eye(self.m) if R is None else onp.asarray(R)
+        # Solve the discrete algebraic Riccati equation and the gain
+        # equation together at SciPy precision, then use JAX for actions.
+        P = solve_discrete_are(A, B, Q, R)
+        self.K = np.asarray(onp.linalg.solve(R + B.T @ P @ B, B.T @ P @ A))
+        self.A, self.B = np.asarray(A), np.asarray(B)
 
     def get_action(self, x):
-        """
-        Description: Return the action based on current state and internal parameters.
+        return -self.K @ np.asarray(x)
 
-        Args:
-            x (float/numpy.ndarray): current state
-
-        Returns:
-            u(float/numpy.ndarray): action to take
-        """
-        return -self.K @ x
-
-    def update(self, cost = None):
-        return
+    def update(self, cost=None):
+        """The stationary gain does not depend on realized costs."""
 
     def plan(self, x, T):
-        """
-        Description: Plan next T actions.
-
-        Args:
-            x (float/numpy.ndarray): starting state
-            T (int): number of timesteps to plan actions for
-            
-        Returns:
-            u (list): list of actions to take
-        """
-        u = []
-        for i in range(T):
-            u.append(self.get_action(x))
-            x = self.A @ x + self.B @ u[i]
-        return u
+        """Roll out the stationary policy for T noiseless transitions."""
+        x = np.asarray(x)
+        actions = []
+        for _ in range(T):
+            u = self.get_action(x)
+            actions.append(u)
+            x = self.A @ x + self.B @ u
+        return actions

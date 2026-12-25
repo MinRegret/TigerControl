@@ -1,103 +1,94 @@
-import tigercontrol
-from tigercontrol.controllers import Controller
-from tigercontrol.controllers.core import quad_loss, action_loss
-from tigercontrol.controllers.core import update_noise
+"""DynaBoost 1 from Agarwal et al., Boosting for Control (2020)."""
 
 import jax
 import jax.numpy as np
-from jax import grad
 
-class DynaBoost(Controller):
+from tigercontrol.controllers.core import DisturbanceController, action_loss, dynamics, quad_loss
+from tigercontrol.controllers.gpc_v2 import GPC_v2
+from tigercontrol.controllers.registration import controller
+
+
+class DynaBoost(DisturbanceController):
+    """Boost weak controllers by linearizing losses at successive prefixes.
+
+    Use 'GPC' for environment-based disturbance-action learners or supply
+    an environment-based class with params, determine_action and update_params.
+    The ensemble, not each hypothetical learner, observes transitions.
     """
-    Description: 
-    """
 
-    def __init__(self, env, controller_id, controller_hyperparams, N = 3, H = 3, cost_fn = quad_loss):
-        """
-        Description: Initializes autoregressive controller parameters
-        Args:
-            controller_id (string): id of weak learner controller
-            controller_params (dict): dict of params to pass controller
-            N (int): default 3. Number of weak learners
-        """
-        self.initialized = True
+    def __init__(self, env, controller_id='GPC', controller_hyperparams=None,
+                 N=3, H=3, cost_fn=quad_loss):
+        if N < 1:
+            raise ValueError("DynaBoost needs at least one learner")
+        self.N, self.env, self.cost_fn = N, env, cost_fn
+        params = dict(controller_hyperparams or {})
+        weak = controller_id
+        if controller_id in ('GPC', 'GPC_v2'):
+            weak = GPC_v2
+            if 'HH' in params:
+                params.setdefault('look_back', params.pop('HH'))
+        elif isinstance(controller_id, str):
+            weak = controller(controller_id)
+        self.controllers = [weak(env=env, **params) for _ in range(N)]
+        memory = max(getattr(learner, 'H', H) for learner in self.controllers)
+        self._init_history(env.n, env.m, H, memory)
+        self.past_partial_actions = np.zeros((N + 1, H, self.m, 1))
+        self._history_ready = False
+        self.grad_action = jax.grad(action_loss)
+        self._prefix_gradient = jax.jit(jax.vmap(
+            lambda actions, w: self.grad_action(actions, w, H, env, cost_fn),
+            in_axes=(0, None)))
 
-        self.n, self.m = env.n, env.m # State & Action Dimensions
-        self.env = env # System
+    def get_partial_actions(self, x):
+        """Return the zero action followed by each weighted prefix."""
+        partial = np.zeros((self.m, 1))
+        actions = [partial]
+        for i, learner in enumerate(self.controllers):
+            prediction = learner.determine_action(learner.params, x, self.w)
+            eta = 2 / (i + 2)
+            partial = (1 - eta) * partial + eta * prediction
+            actions.append(partial)
+        return np.stack(actions)
 
-        # 1. Maintain N copies of the algorithm 
-        assert N > 0
-        self.N, self.H = N, H
-        self.controllers = []
+    def get_grads(self, partial_actions, w, cost_fn=None):
+        # Learner i receives the gradient at prefix i-1, excluding itself.
+        if cost_fn is None:
+            return self._prefix_gradient(partial_actions[:-1], w)
+        return np.stack([self.grad_action(actions, w, self.H, self.env, cost_fn)
+                         for actions in partial_actions[:-1]])
 
-        #past state
-        self.x = np.zeros((self.n, 1))
-        # Past 2H noises
-        self.w = np.zeros((2 * H, self.n, 1))
+    def _linear_loss(self, params, weights, learner):
+        """Evaluate the H-term linear loss on a weak policy's actions."""
+        y = np.zeros_like(self.x)
+        value = 0.
+        for h in range(self.H - 1, -1, -1):
+            w = self.w[:-h] if h else self.w
+            action = learner.determine_action(params, y, w)
+            value += np.vdot(weights[-h-1], action)
+            if h:
+                y = dynamics(self.env, y, action) + self.w[-h]
+        return value
 
-        # 2. Initialize the N weak learners
-        weak_controller_class = tigercontrol.controllers(controller_id)
-        self.weak_controller = controller_class(controller_hyperparams)
-        for _ in range(N):
-            new_controller = new_controller_class(controller_hyperparams)
-            self.controllers.append(new_controller)
+    def update_params(self, cost_fn=None, cost_val=None):
+        weights = self.get_grads(self.past_partial_actions, self.w, cost_fn)
+        for learner, gradient in zip(self.controllers, weights):
+            direction = jax.grad(self._linear_loss)(learner.params, gradient, learner)
+            learner.update_params(grad=direction)
 
-        self.past_partial_actions = np.zeros((N+1, H, self.m, 1))
+    def update(self, cost=None):
+        """A callable overrides the configured full-information loss."""
+        self.update_params(cost_fn=cost if callable(cost) else None)
 
-        # Extract the set of actions of previous learners
-        def get_partial_actions(x):
-            u = np.zeros((self.N + 1, self.m, 1))
-            partial_u = np.zeros((self.m, 1))
-            for i, controller_i in enumerate(self.controllers):
-                eta_i = 2 / (i + 2)
-                pred_u = controller_i.get_action(x)
-                partial_u = (1 - eta_i) * partial_u + eta_i * pred_u
-                u = jax.ops.index_update(u, i + 1, partial_u)
-            return u
-
-        self.get_partial_actions = get_partial_actions
-
-        self.grad_action = grad(action_loss)
-
-        # Extract the set of actions of previous learners
-        def get_grads(partial_actions, w, cost_fn = quad_loss):
-            v_list = [self.grad_action(partial_actions[i], w, self.H, self.env, cost_fn) for i in range(self.N)]
-            return v_list
-
-        self.get_grads = get_grads
-
-        def linear_loss(controller_i_params, grad_i, w):
-            linear_loss_i = 0
-
-            y = np.zeros((n, 1))
-
-            for h in range(self.H):
-                v = self.weak_controller.determine_action(controller_i_params, y, w[:h+H])
-                linear_loss_i += np.dot(grad_i[h], v)
-                y = self.env.dyn(y, v) + w[h+H]
-
-            v = self.weak_controller.determine_action(controller_i_params, y, w[:h+H])
-            linear_loss_i += np.dot(grad_i[h], v)
-
-            return np.sum(linear_loss_i)
-
-        self.grad_linear = grad(linear_loss)
-
-    def update_params(self, cost_fn = quad_loss, cost_val = None):
-
-        grads = self.get_grads(self.past_partial_actions, self.w, cost_fn)
-
-        for controller_i, grad_i in zip(self.controllers, grads):
-            controller_i.update_params(grad = self.grad_linear(controller_i.params, grad_i, self.w))
-
-    def update_history(self, x = None):
-        self.w = update_noise(self.w, x, self.past_partial_actions[-1][-1], self.env)
-        self.x = x
-        self.past_partial_actions = jax.ops.index_update(self.past_partial_actions,\
-                                    jax.ops.index[:, 0], self.get_partial_actions(x))
-        self.past_partial_actions = np.roll(self.past_partial_actions, -1, axis = 1)
+    def update_history(self, x):
+        self._observe(x, self.env)
+        partials = self.get_partial_actions(self.x)
+        self.u = partials[-1]
+        self.past_partial_actions = np.concatenate(
+            (self.past_partial_actions[:, 1:], partials[:, None]), axis=1)
+        self._history_ready = True
 
     def get_action(self, x):
-        return self.get_partial_actions(x)[-1]
-
-
+        if not self._history_ready:
+            self.update_history(x)
+        self._history_ready = False
+        return self._action_shape(x)

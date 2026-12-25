@@ -1,54 +1,41 @@
-"""
-Test for PyBullet double pendulum environment
-"""
+"""Historical double-pendulum tracking example with a 75-step iLQR plan."""
+
 import time
+
+import jax.numpy as jnp
+import numpy as np
 import tigercontrol
-import jax.numpy as np
+from tigercontrol.controllers.ilqr import ILQR
 
 
-# double pendulum test #TODO: finish
 def test_double_pendulum(verbose=False):
-    environment = tigercontrol.environment("DoublePendulum")
-    # observe [cos(theta1) sin(theta1) cos(theta2) sin(theta2) thetaDot1 thetaDot2]
-    L = lambda x, u: (x[0] - x[2])**2
-    dim_x, dim_u = 4, 1
-    obs = environment.reset()
+    # Retain the experiment's synthetic tracking objective.
+    def cost(x, u):
+        return (x[0] - x[2]) ** 2
 
-    update_period = 75
-    T = 75 # horizon
-    threshold = 0.01
-    lamb = 0.1
-    max_iterations = 25
-
-    controller = tigercontrol.controllers("ILQR")
-    controller.initialize(environment, L, dim_x, dim_u, update_period, max_iterations, lamb, threshold)
-
-    if verbose:
-        print("Running iLQR...")
-    # u = controller.plan(obs, T, max_iterations, lamb, threshold)
-
-    index = 0
-    for t in range(10 * T):
-        if verbose: 
-            environment.render()
-            time.sleep(1. / 15.)
-        u = controller.plan(obs)
-        obs, r, done, _ = environment.step(u)
-        index += 1
-
-        if done:
-            if verbose:
-                print("solved double pendulum in {} time steps!".format(t+1))
-            obs = environment.reset()
-        '''
-        if done or index == T:
-            if verbose:
-                print("recomputing u...")
-            u = controller.plan(obs, T, max_iterations, lamb, threshold)
-            index = 0'''
-
-    environment.close()
-    print("test_double_pendulum passed")
+    env = tigercontrol.environment("DoublePendulum", loss=cost)
+    controller = ILQR(env, max_iterations=25, lamb=0.1, threshold=0.01)
+    horizon = 75
+    try:
+        for _ in range(10):
+            x = env.reset()
+            actions = controller.plan(x, horizon)
+            assert actions.shape == (horizon, 1)
+            assert np.isfinite(actions).all()
+            np.testing.assert_array_equal(env.get_state(), x)
+            for action in actions:
+                if verbose:
+                    env.render()
+                    time.sleep(1 / 15)
+                predicted = env.get_dynamics()(x, action)
+                x, reward, done, _ = env.step(action)
+                np.testing.assert_allclose(x, predicted, atol=1e-6)
+                assert np.isfinite(x).all() and np.isfinite(reward)
+                assert abs(x[0]) <= jnp.pi and abs(x[1]) <= jnp.pi
+                if done:
+                    break
+    finally:
+        env.close()
 
 
 if __name__ == "__main__":

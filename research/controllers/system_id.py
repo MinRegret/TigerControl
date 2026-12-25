@@ -1,71 +1,72 @@
-import matplotlib.pyplot as plt
-import jax
+"""Moment-based identification of fully observed linear systems."""
+
 import jax.numpy as np
-import jax.scipy.linalg as linalg
+from jax import random
 import numpy as onp
-import jax.random as random
-import tigercontrol
-from tigercontrol.utils.random import set_key, generate_key
-from tigercontrol.environments import Environment
+
 from tigercontrol.controllers import Controller
-from jax import grad,jit
+from tigercontrol.utils import generate_key
+
 
 class SystemID(Controller):
-    """
-    Description: Identifies unknown matrices A, B of linear dynamical system.
+    """Estimate A and B from Rademacher inputs around a known feedback gain.
+
+    See Gradu et al. (2020), Algorithm 3 and Hazan, Chapter 8. The controller
+    records a state with every action. Calling update also includes the last
+    post-action state, even when there is no further action.
     """
 
     def __init__(self):
         self.initialized = False
 
     def initialize(self, n, m, K=None, k=None, T_0=None, gamma=0.001):
-        """
-        Description: Initialize the dynamics of the model
-        Args:
-            n, m (int): system dynamics dimension
-            K (np.array): control matrix
-            k (int): history to use when estimating A, B
-            T_0 (int): number of total iterations (recommend T_0 = O(T^(2/3)))
-            gamma (float): L2 regularization
-        """
-        self.initialized = True
+        if k is not None and (k < 1 or int(k) != k):
+            raise ValueError("k must be a positive integer")
+        if gamma < 0:
+            raise ValueError("gamma must be nonnegative")
         self.n, self.m = n, m
+        self.K = np.zeros((m, n)) if K is None else np.asarray(K)
+        self.k, self.T_0, self.gamma = k, T_0, gamma
+        self.eta, self.x_history = [], []
+        self._next = None
         self.T = 0
-        self.K = K if K else np.zeros((m, n))
-        self.k = k
-        self.T_0 = T_0 # our implementation uses T instead of T_0
-        self.eta = [] # perturbations
-        self.x_history = [] # history of x's
-        self.gamma = gamma
+        self.initialized = True
 
     def get_action(self, x_t):
-        """ return action """
+        x = np.asarray(x_t).reshape(self.n)
+        eta = random.rademacher(generate_key(), shape=(self.m,))
+        self.eta.append(eta)
+        self.x_history.append(x)
+        self._next = None
         self.T += 1
-        eta_t = 1 - 2*random.randint(generate_key(), minval=0, maxval=2, shape=(self.m,))
-        self.eta.append(eta_t)
-        self.x_history.append(np.squeeze(x_t, axis=1))
-        return - self.K @ x_t + np.expand_dims(eta_t, axis=1)
+        u = -self.K @ x + eta
+        return u[:, None] if np.ndim(x_t) == 2 else u
 
-    def system_id(self):
-        """ returns current estimate of hidden system dynamics """
-        assert self.T > 0
-        k = self.k if self.k else int(0.15 * self.T)
+    def update(self, x_new):
+        self._next = np.asarray(x_new).reshape(self.n)
 
-        # transform eta and x
-        eta_np = np.array(self.eta)
-        x_np = np.array(self.x_history)
-
-        # prepare vectors and retrieve B
-        scan_len = self.T-k-1 # need extra -1 because we iterate over j=0,..,k
-        N_j = np.array([np.dot(x_np[j+1:j+1+scan_len].T, eta_np[:scan_len]) for j in range(k+1)]) / scan_len
-        B = N_j[0] # np.dot(x_np[1:].T, eta_np[:-1]) / (self.T-1)
-        #B = np.dot(x_np[1:].T, eta_np[:-1]) / (self.T-1)
-        # retrieve A
-        C_0, C_1 = N_j[:-1], N_j[1:]
-        C_inv = np.linalg.inv(np.tensordot(C_0, C_0, axes=([0,2],[0,2])) + self.gamma * np.identity(self.n))
-        A = np.tensordot(C_1, C_0, axes=([0,2],[0,2])) @ C_inv + B @ self.K
-
-        return (A, B)
+    def system_id(self, blocks=False):
+        """Use overlapping windows, or disjoint (k+1)-step blocks as in Ch. 8."""
+        states = self.x_history + ([] if self._next is None else [self._next])
+        x = onp.asarray(states, dtype=float)
+        eta = onp.asarray(self.eta, dtype=float)
+        k = max(1, int(.15 * self.T)) if self.k is None else int(self.k)
+        if len(x) < k + 2:
+            raise ValueError("Need at least k + 1 complete transitions")
+        starts = onp.arange(0, len(x) - k - 1, k + 1 if blocks else 1)
+        # All moments use the same starting controls and denominator.
+        signs = eta[starts]
+        moments = [x[starts + j + 1].T @ signs / len(starts) for j in range(k + 1)]
+        B = moments[0]
+        C0 = onp.hstack(moments[:-1])
+        C1 = onp.hstack(moments[1:])
+        # Solve C1 = (A - BK) C0. Augment the design to implement ridge
+        # without inverting potentially singular normal equations.
+        if self.gamma:
+            C0 = onp.hstack((C0, onp.sqrt(self.gamma) * onp.eye(self.n)))
+            C1 = onp.hstack((C1, onp.zeros((self.n, self.n))))
+        closed_loop = onp.linalg.lstsq(C0.T, C1.T, rcond=None)[0].T
+        return np.asarray(closed_loop + B @ onp.asarray(self.K)), np.asarray(B)
 
 
 if __name__ == "__main__":
@@ -119,7 +120,3 @@ if __name__ == "__main__":
     print(B_id)
     print("max diff for A, B: ", np.max(np.abs(A - A_id)), np.max(np.abs(B - B_id)))
     print("norm diff for A, B: ", np.linalg.norm(A - A_id), np.linalg.norm(B - B_id))
-
-
-
-        

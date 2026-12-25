@@ -27,16 +27,22 @@ def test_quadcopter():
     quad_controller.initialize(CONTROLLER_PARAMETERS, GOAL, YAW)
 
     # start control loop
-    motor_action = None
+    initial_error = np.linalg.norm(state[:3] - GOAL)
+    actions = []
     for i in range(1000):
         motor_action = quad_controller.get_action(state)
+        actions.append(motor_action)
         state = quad_environment.step(motor_action)
-    print("test_quadcopter passed")
+    commands = np.stack(actions)
+    assert commands.shape == (1000, 4)
+    assert np.all((commands >= 4000) & (commands <= 9000))
+    assert np.isfinite(state).all()
+    assert np.linalg.norm(state[:3] - GOAL) < initial_error / 2
 
 
 
 class QuadcopterModel(Controller):
-    ''' Description: Simple multi-layer perceptron policy, no internal state '''
+    ''' Cascaded position and attitude PID with per-step integral gains. '''
 
     def __init__(self):
         self.initialized = False
@@ -104,10 +110,9 @@ class QuadcopterModel(Controller):
     def _wrap_angle(self,val):
         return (val + np.pi) % (2 * np.pi) - np.pi
 
-    def get_action(self, obs): # weights can be fount at the end of the file
+    def get_action(self, obs):
         a, self.p_i_term, self.a_i_term = self._get_action(obs, self.p_i_term, self.a_i_term)
         return a
 
 if __name__ == "__main__":
     test_quadcopter()
-    

@@ -1,86 +1,72 @@
-
-"""
-Gradient Pertubation Controller
-"""
-
-import tigercontrol
-from tigercontrol.controllers import Controller
-from tigercontrol.controllers import LQR
-from tigercontrol.controllers.core import quad_loss, policy_loss
+"""Environment-based gradient perturbation controller."""
 
 import jax
 import jax.numpy as np
-from jax import grad
 
-# GPC definition
-class GPC_v2(Controller):
+from tigercontrol.controllers.core import DisturbanceController, policy_loss, quad_loss
 
-    def __init__(self, env, K = None, H = 3, look_back = 3, cost_fn = quad_loss, lr = 0.001):
-        """
-        Description: Initialize the dynamics of the model
-        Args:
-            env (object): environment
-            K (float/numpy.ndarray): Starting policy (optional). 
-            H (postive int): history of the controller 
-            look_back (positive int): history (rollout) of the system 
-            cost_fn (function): cost function
-            lr (float/numpy.ndarray): learning rate(s)
-        """
 
-        self.n, self.m = env.n, env.m # State & Action Dimensions
-        self.env = env
+class GPC_v2(DisturbanceController):
+    """Disturbance-action policy with an arbitrary differentiable model.
 
-        self.t = 1 # Time Counter (for decaying learning rate)
-        self.lr, self.H, self.look_back = lr, H, look_back # Model Hyperparameters
+    Explicitly call update_history(x) before querying get_action(x). The
+    latter is side-effect free for use as a weak learner in DynaBoost.
+    """
 
-        # Model Parameters: initial linear policy / perturbation contributions
-        self.K = np.zeros((self.m, self.n)) if K is None else K
+    def __init__(self, env, K=None, H=3, look_back=3, cost_fn=quad_loss, lr=0.001,
+                 radius=None):
+        self._init_history(env.n, env.m, H, look_back)
+        self.env, self.lr, self.look_back = env, lr, look_back
+        if radius is not None and radius <= 0:
+            raise ValueError("radius must be positive")
+        self.radius = radius
+        self.K = np.zeros((self.m, self.n)) if K is None else np.asarray(K)
         self.params = np.zeros((H, self.m, self.n))
+        self.cost_fn = cost_fn
+        self.grad_policy = jax.grad(policy_loss)
 
-        # Past H + look_back noises
-        self.w = np.zeros((H + look_back, self.n, 1))
+        def loss(params, w, initial, elapsed):
+            return policy_loss(params, self.determine_action, w, look_back, env,
+                               cost_fn, initial, elapsed)
 
-        # past state and past action
-        self.x, self.u = np.zeros((self.n, 1)), np.zeros((self.m, 1))
+        self._gradient = jax.jit(jax.grad(loss))
 
-        self.determine_action = lambda params, x, w: -self.K @ x + \
-                                        np.tensordot(params, w[-self.H:], axes = ([0, 2], [0, 1]))
+    def determine_action(self, params, x, w):
+        return -self.K @ x + np.tensordot(params, w[-self.H:], axes=([0, 2], [0, 1]))
 
-        self.grad_policy = grad(policy_loss)
+    def grad(self, params, w, cost_t=None):
+        elapsed = self.t - 1
+        initial = self.initial_state if elapsed <= self.look_back else np.zeros_like(self.x)
+        if cost_t is None:
+            return self._gradient(params, w, initial, elapsed)
+        return self.grad_policy(params, self.determine_action, w, self.look_back,
+                                self.env, cost_t, initial, elapsed)
 
-    def update_params(self, grad = None, cost_fn = None):
-        """
-        Description: Updates the parameters of the model
-        Args:
-            grad (float/numpy.ndarray): gradient of loss
-            cost_fn (function): current loss function
-            cost_val (float): current cost value
-        """
-        # 1. Update t
-        self.t = self.t + 1 
+    def update_params(self, grad=None, cost_fn=None):
+        if grad is None:
+            grad = self.grad(self.params, self.w, cost_fn)
+        if np.shape(grad) != self.params.shape:
+            raise ValueError("Gradient shape must match the policy parameters")
+        self.params = self.params - self.lr * np.asarray(grad)
+        if self.radius is not None:
+            self.params *= self.radius / np.maximum(self.radius, np.linalg.norm(self.params))
 
-        # 2. Get gradients if not provided
-        delta_params = self.grad_policy(self.params, self.determine_action, \
-            self.w, self.look_back, self.env, cost_fn) if grad is None else grad
-
-        # 3. Execute parameter updates
-        self.params -= self.lr * delta_params
-
-    def update_history(self, x = None):
-        """
-        Description: Updates the system history tracked by of the model
-        Args:
-            x (float/numpy.ndarray): observed state
-        """
-        self.w = update_noise(self.w, x, self.u, self.env)
-        self.x = x
-        self.u = self.determine_action(self.params, x, self.w)
+    def update_history(self, x):
+        self._observe(x, self.env)
+        self.u = self.determine_action(self.params, self.x, self.w)
 
     def get_action(self, x):
-        """
-        Description: Return the action chosen by the controller for state x. No side-effects.
-        Args:
-            x (float/numpy.ndarray): system state
-        """
+        action = self.determine_action(self.params, np.asarray(x).reshape(self.n, 1), self.w)
+        return action.reshape(self.m) if np.ndim(x) == 1 else action
 
-        return self.determine_action(self.params, x, self.w)
+    def update(self, grad=None, cost=None):
+        """Use an explicit gradient, a stage-cost callable, or the configured loss.
+
+        A scalar passed by generic benchmark loops cannot supply derivatives.
+        In that case differentiate the configured loss at the replayed state.
+        """
+        if callable(grad):
+            cost, grad = grad, None
+        elif grad is not None and np.ndim(grad) == 0:
+            grad = None
+        self.update_params(grad=grad, cost_fn=cost if callable(cost) else None)

@@ -127,7 +127,7 @@ class Registry(object):
         """
 
         if path in self.custom:
-            return self.custom[path]()
+            return self.custom[path](**kwargs)
 
         try:
             spec = self.spec(path)
@@ -212,12 +212,16 @@ class Registry(object):
             id(string): id of object in registry
             kwargs(dict): The kwargs to pass to the object class
         """
-        if id in self.specs:
+        if id in self.specs or id in self.custom:
             raise error.Error('Cannot re-register ID {} for {}'.format(id, self))
         self.specs[id] = Spec(id, self.regexp, **kwargs)
 
     # register a custom controller class
     def register_custom(self, id, custom_class):
+        if id in self.custom or id in self.specs:
+            raise error.Error(f"Cannot re-register ID {id}")
+        if not self.regexp.fullmatch(id):
+            raise error.Error(f"Malformed ID {id}")
         self.custom[id] = custom_class
 
     def __repr__(self):
@@ -225,4 +229,3 @@ class Registry(object):
 
     def __str__(self):
         return "<TigerControl Registry>"
-

@@ -51,87 +51,45 @@ class KalmanFilter(Controller):
         Returns:
             None
         """
-        x, A, B, H, P, Q, R = self.to_ndarray(x), self.to_ndarray(A), self.to_ndarray(B), self.to_ndarray(H), self.to_ndarray(P), self.to_ndarray(Q), self.to_ndarray(R)
-
-        self.x, self.A, self.B, self.H, self.P, self.Q, self.R  = x, A, B, H, P, Q, R
-        self.K = np.array(A.shape) # jax.numpy.ndarray(A.shape) throws an error
-
+        self.x = np.asarray(x, dtype=float).reshape(-1, 1)
+        n = self.x.shape[0]
+        self.A, self.P, self.Q = [np.asarray(v, dtype=float).reshape(n, n)
+                                  for v in (A, P, Q)]
+        self.B = np.asarray(B, dtype=float).reshape(n, -1)
+        self.H = np.asarray(H, dtype=float).reshape(-1, n)
+        m = self.H.shape[0]
+        self.R = np.asarray(R, dtype=float).reshape(m, m)
+        self.K = np.zeros((n, m))
 
     def to_ndarray(self, x):
-        """
-        Description: If x is a scalar, transform it to a (1, 1) numpy.ndarray;
-        otherwise, leave it unchanged.
-        Args:
-            x (float/numpy.ndarray)
-        Returns:
-            A numpy.ndarray representation of x
-        """
-        x = np.asarray(x)
-        if np.ndim(x) == 0:
-            x_2D = x[None, None]
-        return x_2D
-        
-    def step(self, u, z, n = 1):
-        """
-        Description:
-            Takes input measurement and control signal at current time-step,
-            updates internal parameters, then returns the corresponding
-            estimated true value.
-        Args:
-            u (float/numpy.ndarray): control signal at current time-step
-            z (float/numpy.ndarray): measurement at current time-step
-            n (non-negative int): number of 'time' updates before
-                                 'measurement' update
-        Returns:
-            Estimated true value
-        """
+        return np.atleast_2d(np.asarray(x))
 
-        u, z = self.to_ndarray(u), self.to_ndarray(z)
+    def _posterior(self, u, z, n):
+        if not isinstance(n, int) or n < 0:
+            raise ValueError("n must be a nonnegative integer")
+        u = np.asarray(u).reshape(self.B.shape[1], 1)
+        z = np.asarray(z).reshape(self.H.shape[0], 1)
+        x, P = self.x, self.P
+        for _ in range(n):
+            x = self.A @ x + self.B @ u
+            P = self.A @ P @ self.A.T + self.Q
 
-        for i in range(n):
-            # time update
-            self.x = self.A @ self.x + self.B @ u
-            self.P = self.A @ self.P @ self.A.T + self.Q
+        S = self.H @ P @ self.H.T + self.R
+        K = np.linalg.solve(S, self.H @ P).T
+        x = x + K @ (z - self.H @ x)
+        # Joseph form avoids subtracting two nearly equal covariances.
+        J = np.eye(P.shape[0]) - K @ self.H
+        P = J @ P @ J.T + K @ self.R @ K.T
+        return x, (P + P.T) / 2, K
 
-        # measurement update
-        self.K = self.P @ self.H.T @ np.linalg.inv(self.H @ self.P @ self.H.T + self.R)
-        self.x = self.x + self.K @ (z - self.H @ self.x)
-        self.P = self.P - self.K @ self.H @ self.P
+    def step(self, u, z, n=1):
+        """Advance n times with fixed input, then incorporate one measurement."""
+        self.x, self.P, self.K = self._posterior(u, z, n)
+        return self.x
 
-        if(type(z) is float):
-            return float(self.x)
-        else:
-            return self.x
-
-    def predict(self, u, z, n = 1):
-        """
-        Description:
-            Takes input measurement and control signal at current time-step,
-            and returns the corresponding estimated true value
-        Args:
-            u (float/numpy.ndarray): control signal at current time-step
-            z (float/numpy.ndarray): measurement at current time-step
-        Returns:
-            Estimated true value
-        """
-
-        u, z = self.to_ndarray(u), self.to_ndarray(z)
-
-        for i in range(n):
-            # time update
-            x_temp = self.A @ self.x + self.B @ u
-            P_temp = self.A @ self.P @ self.A.T + self.Q
-
-        # measurement update
-        K_temp = P_temp @ self.H.T @ np.linalg.inv(self.H @ P_temp @ self.H.T + self.R)
-        x_temp = x_temp + K_temp @ (z - self.H @ x_temp)
-
-        if(type(z) is not np.ndarray):
-            return float(x_temp)
-        else:
-            return x_temp
-
+    def predict(self, u, z, n=1):
+        """Return the same posterior mean as step without modifying the filter."""
+        return self._posterior(u, z, n)[0]
 
     def __str__(self):
         return "<KalmanFilter Controller>"
-

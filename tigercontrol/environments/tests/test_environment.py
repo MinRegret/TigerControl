@@ -1,68 +1,52 @@
-"""
-Test for all TigerControl environments
-"""
-import time
-import tigercontrol
-import jax.numpy as np
-import sys
+"""Exercise every registered environment through the public factory."""
+
 import argparse
 
+import jax.numpy as jnp
+import numpy as np
+import pytest
 
-def test_environments(stress=True):
-    """ Description: test all environments """
-    env_ids = tigercontrol.environment_registry.list_ids() # get all controllers
-
-    for env_id in env_ids:
-        print("\n------ {} tests -----\n".format(env_id))
-        try:
-            test_environment(env_id, stress=stress)
-        except Exception as e:
-            print("ERROR: environment {} raised error {}".format(env_id, e))
+import tigercontrol
 
 
-def test_environment(env_id, stress=True):
-    """ Description: run test for a single environment """
-    test_api(env_id)
-    if stress: 
-        test_stress(env_id)
-
-
+@pytest.mark.parametrize("env_id", tigercontrol.environment_registry.list_ids())
 def test_api(env_id):
-    """ Description: verify that all default methods work for this environment """
-    environment_class = tigercontrol.environment(env_id)
-    env = environment_class()
-    n, m = env.get_state_dim(), env.get_action_dim() # get dimensions of system
-    x_0 = env.reset() # first state
-    x_1 = env.step(np.zeros(m)) # try step with 0 action
-    assert np.isclose(x_0, env.reset()) # assert reset return back to original state
+    env = tigercontrol.environment(env_id)
+    x = env.reset()
+    assert x.shape == (env.get_state_dim(),)
+    action = jnp.zeros(env.get_action_dim())
+    expected = env.get_dynamics()(x, action)
+    result = env.step(action)
+    actual = result[0] if isinstance(result, tuple) else result
+    np.testing.assert_allclose(actual, expected)
+    np.testing.assert_allclose(actual, env.get_state())
+    np.testing.assert_array_equal(env.reset(), env.get_state())
+    env.close()
 
 
+def _exercise(env_id, steps):
+    env = tigercontrol.environment(env_id)
+    # Keep runs within the angle and velocity scales of the control tasks.
+    for t in range(steps):
+        if t % 50 == 0:
+            env.reset()
+        env.step(jnp.full(env.m, 1. if t % 2 == 0 else -1.))
+        assert np.isfinite(env.get_state()).all(), (env_id, t)
+    env.close()
+
+
+@pytest.mark.parametrize("env_id", tigercontrol.environment_registry.list_ids())
 def test_stress(env_id):
-    """ Description: run environment in a few high pressure situations """
-    environment_class = tigercontrol.environment(env_id)
-    env = environment_class()
-    n, m = env.get_state_dim(), env.get_action_dim() # get dimensions of system
-    x_0 = env.reset()
-    for t in range(10000):
-        env.step(t * np.ones(m))
+    _exercise(env_id, 100)
 
 
-
-# main file
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--stress", type=bool, help="perform stress test", default=True)
-    parser.add_argument("--env", type=str, help="environment id/name", default="all")
+    parser.add_argument("--stress", action="store_true", help="run for 10000 steps")
+    parser.add_argument("--env", choices=["all", *tigercontrol.environment_registry.list_ids()],
+                        default="all")
     args = parser.parse_args()
-
-
-    # if no env specified, run tests for all envs
-    if args.env == "all":
-        test_environments(stress=args.stress)
-    # check specified env is in registry and run individual tests
-    else:
-        if args.env not in tigercontrol.environment_registry.list_ids():
-            raise Exception("{} is not a valid env id".format(args.env))
-        test_environment(args.env, args.stress)
-
-
+    ids = tigercontrol.environment_registry.list_ids() if args.env == "all" else [args.env]
+    for env_id in ids:
+        test_api(env_id)
+        _exercise(env_id, 10000 if args.stress else 100)

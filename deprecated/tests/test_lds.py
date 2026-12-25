@@ -1,54 +1,54 @@
-# test the LDS environment class
+"""LDS with custom process noise and partial or full observations."""
 
-import jax.numpy as np
+import jax.numpy as jnp
 import jax.random as random
+import numpy as np
 import tigercontrol
-import matplotlib.pyplot as plt
-from tigercontrol.utils.random import generate_key
 
 
 def test_lds(steps=1000, show_plot=False, verbose=False):
-    T = steps
-    n, m, d = 10, 10, 2 # state, input, and observation dimension
-    environment = tigercontrol.environment("LDS")
+    n, m, d = 10, 10, 2
+    keys = iter(random.split(random.PRNGKey(17), 6))
+    matrices = {
+        name: random.normal(next(keys), shape)
+        for name, shape in {"A": (n, n), "B": (n, m), "C": (d, n), "D": (d, m)}.items()
+    }
+    # Bound the dynamics including the +0.1 x term in the custom disturbance.
+    matrices["A"] *= 0.8 / jnp.linalg.norm(matrices["A"], ord=2)
+    A, B, C, D = (matrices[name] for name in "ABCD")
+    x0 = random.normal(next(keys), (n,))
+    inputs = random.normal(next(keys), (steps, m))
 
-    system_params = {}
-    gaussian = lambda dims: random.normal(generate_key(), shape=dims)
-    for matrix, shape in {'A':(n, n), 'B':(n, m), 'C':(d, n), 'D':(d, m)}.items():
-        system_params[matrix] = gaussian(shape)
-    system_params_only_AC = {}
-    system_params_only_AC['A'] = system_params['A']
-    system_params_only_AC['C'] = system_params['C']
-    x_init = gaussian((n,))
+    def process(x, u):
+        return 0.1 * x + jnp.cos(u)
 
-    # Test custom noise
-    custom_nd_vector = lambda x, u: (0.1 * x + np.cos(u), 0)
-    custom_nd_scalar = lambda x, u: 0.1 * x + np.cos(u)
-    environment = tigercontrol.environment("LDS")
-    environment.reset(n, m, d, partially_observable=True, noise_distribution=custom_nd_vector)
-    environment = tigercontrol.environment("LDS")
-    environment.reset(n, m, d=None, partially_observable=False, noise_distribution=custom_nd_scalar) #, system_params={})
+    partial = tigercontrol.environment(
+        "LDS", n=n, m=m, d=d, partially_observable=True, system_params=matrices,
+        initial_state=x0, noise_distribution=lambda x, u: (process(x, u), 0),
+    )
+    np.testing.assert_allclose(partial.reset(), C @ x0, atol=1e-6)
+    u = inputs[0]
+    x1 = A @ x0 + B @ u + process(x0, u)
+    np.testing.assert_allclose(partial.step(u), C @ x1 + D @ u, atol=1e-5)
+    np.testing.assert_allclose(partial.hidden(), x1, atol=1e-6)
 
-
-    test_output = []
-    for t in range(T):
-        u = random.normal(generate_key(), shape=(m,))
-        test_output.append(environment.step(u))
-
-    info = environment.hidden()
+    env = tigercontrol.environment(
+        "LDS", n=n, m=m, system_params={"A": A, "B": B}, initial_state=x0,
+        noise_distribution=process,
+    )
+    env.reset()
+    outputs = np.stack([env.step(u) for u in inputs])
+    assert env.T == steps and np.isfinite(outputs).all()
+    np.testing.assert_allclose(outputs[0], x1, atol=1e-6)
+    np.testing.assert_allclose(outputs[-1], env.hidden())
     if verbose:
-        print(info)
-
-    assert environment.T == T
+        print(env.hidden())
     if show_plot:
-        plt.plot(test_output)
-        plt.title("lds")
-        plt.show(block=False)
-        plt.pause(3)
-        plt.close()
-    print("test_lds passed")
-    return
+        import matplotlib.pyplot as plt
+        plt.plot(outputs)
+        plt.title("LDS with state-dependent noise")
+        plt.show()
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     test_lds(show_plot=True)

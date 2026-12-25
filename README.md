@@ -1,52 +1,40 @@
 # TigerControl
-**********
 
-## NOTE
-This library is deprecated. Please refer to our new control library, [deluca](https://github.com/MinRegret/deluca).
+TigerControl is a research framework for comparing controllers on simulated dynamical systems. **This public archive is read-only.** Its successor [DeLuca](https://github.com/MinRegret/deluca) is also archived.
 
-**TigerControl** is an open-source framework for benchmarking control algorithms in simulated and real settings, and is available for anyone to download and use. By reducing algorithms to a set of standard APIs, TigerControl allows the user to quickly switch between controllers and tasks while running experiments and plotting results on the go, and for quick and simple comparison between controller performances. TigerControl also comes with built-in standard control algorithms for comparison or other use.
+The [original revision](https://github.com/MinRegret/TigerControl/tree/b1ca0617cbb2198f9d5cb37f725f3d7accbab08f) preserves the historical code and notebooks. The corrected version changes some results. See the [validation notes](VALIDATION.md) for references, implementation choices and limits on reproduction.
 
+## Running the examples
 
-Overview
-========
+From a checkout on Linux with Python 3.12, run the following commands.
 
-Although there are several machine learning platforms that aid with the implementation of algorithms, there are far fewer readily available tools for benchmarks and comparisons. The main implementation frameworks (eg. Keras, PyTorch) provide certain small-scale tests, but these are in general heavily biased towards the batch setting. Other platforms such as OpenAI Gym are great for the testing of reinforcement learning controllers, but as many online algorithms depend on access to interal dynamics or loss derivatives, this too is suboptimal. TigerControl exists to fill this gap — we provide a variety of evaluation settings to test online control algorithms on, with more diversity and generality than any other online benchmarking platform.
-
-
-Installation
-============
-
-### Quick install (excluding PyBullet)
-
-Clone the directory and use pip or pip3 to set up a minimal installation of TigerControl, which excludes PyBullet control environments.
-
-```
-    git clone https://github.com/MinRegret/tigercontrol.git
-    pip install -e tigercontrol
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-test.txt -e .
+python -m pip check
+python -m pytest -q
+python scripts/check_notebooks.py
 ```
 
-You can now use TigerControl in your Python code by calling `import tigercontrol` in your files. 
+The notebook runner executes each of the 14 notebooks in a fresh IPython process without saving output. Start with the [quick start](research/tutorials/notebooks/QuickStart.ipynb) or the [LQR and GPC comparison](research/tutorials/notebooks/LQR%20vs.%20GPC.ipynb).
 
+## Comparing controllers
 
-### Full install (including PyBullet)
+```python
+import tigercontrol as tc
 
-Before installing TigerControl's dependencies, create a new conda environment in order to avoid package conflicts.
-
-```
-    conda create -n name-of-your-environment python=3.x
-    conda activate name-of-your-environment
-```
-
-Next, clone the GitHub repository and install the full package.
-
-```
-    git clone https://github.com/MinRegret/tigercontrol.git
-    pip install -e 'tigercontrol[all]'
+tc.set_key(7)
+trial = tc.Experiment(
+    {"LDS": {"n": 2, "m": 1, "noise_distribution": "normal", "noise_magnitude": 0.1}},
+    ["LQR", "GPC", "BPC"],
+    timesteps=100,
+)
+print(trial.scoreboard())
 ```
 
+The scoreboard reports mean stage costs. Each controller sees the same system and disturbance draws. Use `tc.environment("LDS")` for an environment instance, `tc.controller("LQR")` for a controller class and `tc.planner("ILQR")` for the trajectory planner.
 
-For more information
-====================
+The supported simulations are LDS, CartPole, Pendulum, DoublePendulum and Quadcopter. The earlier PyBullet wrappers under `deprecated/` and the generated historical documentation describe retired interfaces.
 
-To learn more about TigerControl and how to incorporate it into your research, check out the Quickstart guide in the ```tigercontrol/tutorials``` folder. Alternatively, check out our [readthedocs](https://tigercontrol.readthedocs.io/en/latest/) page for more documentation and APIs.
-
+[Introduction to Online Control](https://www.ehazan.com/control/) · [Apache License 2.0](LICENSE)

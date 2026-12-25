@@ -1,74 +1,40 @@
+"""Compare LSTM updates on the same seeded ARMA series."""
 
-import tigercontrol
-from tigercontrol.utils.optimizers import *
-from tigercontrol.utils.optimizers.losses import mse
+from time import perf_counter
+
 import matplotlib.pyplot as plt
-import time
-from tqdm import tqdm
+import numpy as np
 
-def avg_regret(loss):
-        avg_regret = []
-        cur_avg = 0
-        for i in range(len(loss)):
-            cur_avg = (i / (i + 1)) * cur_avg + loss[i] / (i + 1)
-            avg_regret.append(cur_avg)
-        return avg_regret
+from tigercontrol.utils.optimizers import Adam, OGD, ONS
 
-def test_ons(show=False):
+if __package__:
+    from .forecasting import recurrent_loss, scenarios, windows
+else:
+    from forecasting import recurrent_loss, scenarios, windows
 
-    #tigercontrol.set_key(0) # consistent randomness
 
-    environment = tigercontrol.environment('LDS')
-    x, y_true = environment.reset()
-
-    controllers = []
-    labels = ['OGD', 'ONS', 'Adam'] # don't run deprecated ONS
-
-    controller = tigercontrol.controllers('LSTM')
-    controller.initialize(n = 1, m = 1, optimizer=OGD) # initialize with class
-    controllers.append(controller)
-
-    #controller = tigercontrol.controllers('AutoRegressor')
-    #controller.initialize(optimizer=Adagrad) # initialize with class
-    #controllers.append(controller)
-
-    controller = tigercontrol.controllers('LSTM')
-    controller.initialize(n = 1, m = 1, optimizer=ONS) # initialize with class
-    controllers.append(controller)
-
-    #controller = tigercontrol.controllers('AutoRegressor')
-    #controller.initialize(optimizer=Adam) # initialize with class
-    #controllers.append(controller)
-
-    losses = [[] for i in range(len(controllers))]
-    update_time = [0.0 for i in range(len(controllers))]
-    for t in tqdm(range(2000)):
-        for i in range(len(controllers)):
-            l, controller = losses[i], controllers[i]
-            y_pred = controller.predict(x)
-            l.append(mse(y_pred, y_true))
-
-            t = time.time()
-            controller.update(y_true)
-            update_time[i] += time.time() - t
-        x, y_true = environment.step()
-
-    print("time taken:")
-    for t, label in zip(update_time, labels):
-        print(label + ": " + str(t))
-
+def test_ons(show=False, steps=2000):
+    X, y = windows(scenarios(steps + 8)["Stationary"], 8)
+    initial, gradient = recurrent_loss(hidden=3)
+    gradient(initial, X[0], y[0])[0].block_until_ready()
+    for cls in [OGD, ONS, Adam]:
+        opt = cls(learning_rate=.01)
+        params = initial
+        losses = []
+        start = perf_counter()
+        for x, target in zip(X, y):
+            loss, g = gradient(params, x, target)
+            losses.append(float(loss))
+            params = opt.update(params, g)
+        assert np.isfinite(losses).all() and len(losses) == steps
+        print(cls.__name__, "MSE", np.mean(losses), "seconds", perf_counter() - start)
+        if show:
+            plt.semilogy(np.cumsum(losses) / np.arange(1, steps+1), label=cls.__name__)
     if show:
-        plt.yscale('log')
-        for l, label in zip(losses, labels):
-            plt.plot(l, label = label)
-            #plt.plot(avg_regret(l), label = label)
         plt.legend()
-        plt.title("Autoregressors on ENSO-T6")
-        plt.show(block=False)
-        plt.pause(300)
-        plt.close()
-        
-    print("test_ons passed")
+        plt.ylabel("Running MSE")
+        plt.show()
+
 
 if __name__ == "__main__":
     test_ons(show=True)

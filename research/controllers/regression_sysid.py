@@ -1,68 +1,73 @@
+"""Joint least-squares regression for the dynamics x_next = A x + B u."""
 
-import jax
 import jax.numpy as np
-import jax.scipy.linalg as linalg
-import jax.random as random
-from jax import grad,jit
-
+from jax import random
 import numpy as onp
-from scipy import linalg as scilinalg # needed for least squares
-import tigercontrol
-import matplotlib.pyplot as plt
 
-from tigercontrol.utils.random import set_key, generate_key
-from tigercontrol.environments import Environment
 from tigercontrol.controllers import Controller
+from tigercontrol.utils import generate_key
 
 
 class RegressionSystemID(Controller):
-    """
-    Description: Identifies unknown matrices A, B of linear dynamical system.
-    """
+    """Estimate A and B from complete transitions within each episode."""
 
     def __init__(self):
         self.initialized = False
 
     def initialize(self, n, m, K=None, learning_rate=0.001):
-        """
-        Description: Initialize the dynamics of the model
-        Args:
-            n, m (int): system dynamics dimension
-            K (np.array): control matrix
-        """
-        self.initialized = True
         self.n, self.m = n, m
-        self.T = 0
-        self.K = K if K else np.zeros((m, n))
+        self.K = np.zeros((m, n)) if K is None else np.asarray(K)
         self.lr = learning_rate
-        self.x_history = []
-        self.u_history = []
+        self.stash, self.x_history, self.u_history = [], [], []
+        self._next = None
+        self.A, self.B = np.eye(n), np.zeros((n, m))
+        self.T = 0
+        self.initialized = True
 
-        # initialize matrices
-        self.A = np.identity(n)
-        self.B = np.zeros((n, m))
-
-    def get_action(self, x_t):
-        """ return action """
+    def get_action(self, x_t, done=False):
+        """Record the observed state, closing this episode if it is terminal."""
+        x = np.asarray(x_t).reshape(self.n)
+        u = -self.K @ x + random.rademacher(generate_key(), shape=(self.m,))
+        self.x_history.append(x)
+        self.u_history.append(u)
+        self._next = None
         self.T += 1
-        eta_t = 1 - 2*random.randint(generate_key(), minval=0, maxval=2, shape=(self.m,))
-        u_t = - self.K @ x_t + np.expand_dims(eta_t, axis=1)
-        self.x_history.append(np.squeeze(x_t, axis=1))
-        self.u_history.append(np.squeeze(u_t, axis=1))
-        return u_t
+        if done:
+            self._finish_episode()
+        return u[:, None] if np.ndim(x_t) == 2 else u
+
+    def update(self, x_new, done=False):
+        """Supply a final successor explicitly when no next action is queried."""
+        self._next = np.asarray(x_new).reshape(self.n)
+        if done:
+            self._finish_episode()
+
+    def _episode(self):
+        states = self.x_history + ([] if self._next is None else [self._next])
+        return states, self.u_history[:len(states)-1]
+
+    def _finish_episode(self):
+        states, actions = self._episode()
+        if len(states) > 1:
+            self.stash.append((states, actions))
+        self.x_history, self.u_history, self._next = [], [], None
 
     def system_id(self):
-        """ returns current estimate of hidden system dynamics """
-        assert self.T > 1 # need at least 2 data points
-
-        # transform x and u into regular numpy arrays for least squares
-        x_np = onp.array(self.x_history)
-        u_np = onp.array(self.u_history)
-
-        # regression on A and B jointly
-        A_B = scilinalg.lstsq(np.hstack((x_np[:-1], u_np[:-1])), x_np[1:])[0]
-        A, B = np.array(A_B[:self.n]).T, np.array(A_B[self.n:]).T
-        return (A, B)
+        """Repeated fits do not duplicate observations or link across resets."""
+        episodes = self.stash + [self._episode()]
+        pairs = [(onp.asarray(x), onp.asarray(u)) for x, u in episodes if len(x) > 1]
+        if not pairs:
+            raise ValueError("Need at least one complete transition")
+        design = onp.vstack([onp.hstack((x[:-1], u)) for x, u in pairs])
+        targets = onp.vstack([x[1:] for x, u in pairs])
+        # Promoting float32 trajectories to float64 cannot recover lost
+        # precision. Treat roundoff-sized singular values as unobserved.
+        dtype = targets.dtype if onp.issubdtype(targets.dtype, onp.inexact) else float
+        cutoff = max(design.shape) * onp.finfo(dtype).eps
+        coefficients = onp.linalg.lstsq(design.astype(float), targets, rcond=cutoff)[0]
+        self.A = np.asarray(coefficients[:self.n].T)
+        self.B = np.asarray(coefficients[self.n:].T)
+        return self.A, self.B
 
 
 if __name__ == "__main__":
@@ -120,7 +125,3 @@ if __name__ == "__main__":
     print(B_id)
     print("max diff for A, B: ", np.max(np.abs(A - A_id)), np.max(np.abs(B - B_id)))
     print("norm diff for A, B: ", np.linalg.norm(A - A_id), np.linalg.norm(B - B_id))
-
-
-
-        

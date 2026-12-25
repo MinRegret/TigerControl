@@ -1,14 +1,7 @@
-future
 numpy
+scipy
 jax
 jaxlib
-setuptools
-memory_profiler
 matplotlib
 pandas
-xlrd
-tqdm
-PrettyTable
-gym
 cvxopt
-argparse

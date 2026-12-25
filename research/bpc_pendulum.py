@@ -1,79 +1,43 @@
-# run BPC on cartpole
+"""Column-vector pendulum with the higher torque limit used in BPC experiments."""
 
-import jax
-import jax.numpy as np
-import numpy as onp
-import time
-import tigercontrol
-from tigercontrol.environments import Environment
+import jax.numpy as jnp
+from jax import random
 
-class Pendulum:
-    def __init__(self, g=10.0):
-        self.max_speed=20.
-        #self.max_torque=1.
-        self.max_torque=3. # INCREASED TORQUE
-        self.dt=.05
-        self.g = g
-        self.action_space = (1,)
-        self.observation_space = (2,)
-        self.n, self.m = 2, 1
+from tigercontrol.environments import Pendulum as _Pendulum
+from tigercontrol.utils import generate_key
 
-        @jax.jit
-        def angle_normalize(x):
-            x = np.where(x > np.pi, x - 2*np.pi, x)
-            x = np.where(x < -np.pi, x + 2*np.pi, x)
-            return x
-        self.angle_normalize = angle_normalize
 
-        @jax.jit
-        def _dynamics(x, u):
-            th, th_dot = x
-            g = self.g
-            m = 1.
-            l = 1.
-            dt = self.dt
-            u = np.clip(u, -self.max_torque, self.max_torque)[0]
-            th_dot_dot = (-3.*g)/(2.*l) * np.sin(th + np.pi) + 3./(m*l**2) * u
-            new_th = self.angle_normalize(th + th_dot*dt)
-            new_th_dot = th_dot + th_dot_dot*dt 
-            new_th_dot = np.clip(new_th_dot, -self.max_speed, self.max_speed)
-            return np.array([new_th, new_th_dot])
-        self._dynamics = _dynamics
-        jacobian = jax.jacrev(self._dynamics, argnums=(0,1))
-        self.dynamics_jacobian = jax.jit(lambda x, u: jacobian(x, u))
+class Pendulum(_Pendulum):
+    def __init__(self, g=10.):
+        super().__init__(g=g)
+        self.max_torque = 3.
 
-    def get_dynamics(self, x, u):
+    def dynamics_jacobian(self, x, u):
+        jac = self.get_dynamics_jacobian()(x, u)
+        return jac[:, :self.n], jac[:, self.n:]
+
+    def get_dynamics(self, x=None, u=None):
+        if x is None and u is None:
+            return super().get_dynamics()
         return self.dynamics_jacobian(x, u)
 
     def initialize(self):
         return self.reset()
 
     def step(self, u):
-        self._state = self._dynamics(self._state, np.squeeze(u, axis=1))
-        return np.expand_dims(self._state, axis=1)
+        state, _, _ = super().step(u)
+        return state[:, None]
 
     def reset(self):
-        theta = 0. # random.uniform(generate_key(), minval=-np.pi, maxval=np.pi)
-        thdot = np.array(onp.random.uniform(-1, 1))
-        self._state = np.array([theta, thdot])
-        return np.expand_dims(self._state, axis=1)
+        speed = random.uniform(generate_key(), minval=-1., maxval=1.)
+        self._state = jnp.array([0., speed])
+        self.last_u = 0.
+        return self._state[:, None]
 
 
 if __name__ == "__main__":
     env = Pendulum()
-    x = env.reset()
-    print("success! x = ", x)
-    for i in range(10):
-        u = np.zeros((1,1))
-        x = env.step(u)
-        print("x = ", x)
-
-    a, b = env.get_dynamics(np.zeros(2), np.zeros(1))
-    print("a: ", a)
-    print("b: ", b)
-
-
-
-
-
-
+    print(env.reset())
+    for _ in range(10):
+        print(env.step(jnp.zeros((1, 1))))
+    print(env.get_dynamics(jnp.zeros(2), jnp.zeros(1)))

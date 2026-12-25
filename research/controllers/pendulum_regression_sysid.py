@@ -1,79 +1,17 @@
+"""Episode-aware regression shared with the linear-system experiments."""
 
-import jax
-import jax.numpy as np
-import jax.scipy.linalg as linalg
-#import jax.random as random
-import numpy.random as random
-from jax import grad,jit
+if __package__:
+    from .regression_sysid import RegressionSystemID
+else:
+    from regression_sysid import RegressionSystemID
 
-import numpy as onp
-from scipy import linalg as scilinalg # needed for least squares
-import tigercontrol
-import matplotlib.pyplot as plt
-
-from tigercontrol.utils.random import set_key, generate_key
-from tigercontrol.environments import Environment
-from tigercontrol.controllers import Controller
-
-
-class RegressionSystemID(Controller):
-    """
-    Description: Identifies unknown matrices A, B of linear dynamical system.
-    """
-
-    def __init__(self):
-        self.initialized = False
-
-    def initialize(self, n, m, K=None, learning_rate=0.001):
-        self.initialized = True
-        self.n, self.m = n, m
-        self.T = 0
-        self.K = K if K else np.zeros((m, n))
-        self.lr = learning_rate
-        self.stash = []
-        self.x_history = []
-        self.u_history = []
-
-        # initialize matrices
-        self.A = np.identity(n)
-        self.B = np.zeros((n, m))
-
-    def get_action(self, x_t, done):
-        """ return action """
-        self.T += 1
-        # regular numpy
-        eta_t = 1 - 2*random.randint(2, size=(self.m,)) 
-        u_t = - self.K @ x_t + np.expand_dims(eta_t, axis=1)
-        self.x_history.append(np.squeeze(x_t, axis=1))
-        self.u_history.append(np.squeeze(u_t, axis=1))
-        #u_t = - self.K @ x_t + eta_t
-        #self.x_history.append(x_t)
-        #self.u_history.append(u_t)
-        if done:
-          if len(self.x_history) > 1:
-            self.stash.append((self.x_history, self.u_history))
-          self.x_history = []
-          self.u_history = []
-        return u_t
-
-    def system_id(self):
-        """ returns current estimate of hidden system dynamics """
-        assert self.T > 1 # need at least 2 data points
-        if len(self.x_history) > 0:
-          self.stash.append((self.x_history, self.u_history))
-
-        # transform x and u into regular numpy arrays for least squares
-        x_t = onp.vstack([onp.array(x[:-1]) for x, u in self.stash])
-        u_t = onp.vstack([onp.array(u[:-1]) for x, u in self.stash])
-        x_t1 = onp.vstack([onp.array(x[1:]) for x, u in self.stash])
-
-        # regression on A and B jointly
-        A_B = scilinalg.lstsq(np.hstack((x_t, u_t)), x_t1)[0]
-        A, B = np.array(A_B[:self.n]).T, np.array(A_B[self.n:]).T
-        return (A, B)
+__all__ = ["RegressionSystemID"]
 
 
 if __name__ == "__main__":
+
+    import jax.numpy as np
+    import numpy.random as random
 
     T = 1000
     T_0 = 1000 # system identification
@@ -111,7 +49,3 @@ if __name__ == "__main__":
     print(B_id)
     print("max diff for A, B: ", np.max(np.abs(A - A_id)), np.max(np.abs(B - B_id)))
     print("norm diff for A, B: ", np.linalg.norm(A - A_id), np.linalg.norm(B - B_id))
-
-
-
-        

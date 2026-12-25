@@ -1,87 +1,40 @@
-"""
-Test for all TigerControl controllers
-"""
-import time
-import tigercontrol
-import jax.numpy as np
-import sys
+"""Exercise the registered controllers through their public online API."""
+
 import argparse
 
-# default parameters for every controller
-control_params = {
-    'GPC': {
-        'A': np.identity(3),
-        'B': np.identity(3),
-    },
-    'BPC': {
-        'A': np.identity(3),
-        'B': np.identity(3),
-    },
-    'LQR': {
-        'A': np.identity(3),
-        'B': np.identity(3),
-    },
-    'DynaBoost': {
-    },
-}
+import jax.numpy as jnp
+import numpy as np
+
+import tigercontrol
+from tigercontrol.environments import LDS
 
 
-
-def test_controllers(stress=True):
-    """ Description: test all controllers """
-    ctrl_ids = tigercontrol.controller_registry.list_ids() # get all controllers
-
-    for ctrl_id in ctrl_ids:
-        print("\n------ {} tests -----\n".format(ctrl_id))
-        test_controller(ctrl_id, stress=stress)
-
-
-def test_controller(ctrl_id, stress=True):
-    """ Description: run test for a single controller """
-    try:
-        test_api(ctrl_id)
-        if stress: test_stress(ctrl_id)
-    except Exception as e:
-        print("ERROR: controller {} raised error {}".format(ctrl_id, e))
+def run_controller(ctrl_id, steps):
+    A, B = .8 * jnp.eye(3), jnp.eye(3, 2)
+    params = {'A': A, 'B': B}
+    if ctrl_id == 'DynaBoost':
+        params = dict(env=LDS(3, 2, system_params=params),
+                      controller_id='GPC', controller_hyperparams={'H': 2})
+    ctrl = tigercontrol.controller(ctrl_id)(**params)
+    x = jnp.ones(3)
+    for t in range(steps):
+        u = ctrl.get_action(x)
+        assert u.shape == (2,)
+        assert np.all(np.isfinite(u))
+        ctrl.update(x @ x + u @ u)
+        x = A @ x + B @ u + .1 * jnp.sin(t)
 
 
-def test_api(ctrl_id):
-    """ Description: verify that all default methods work for this controller """
-    controller_class = tigercontrol.controller(ctrl_id)
-    n, m = 3, 2 # arbitrary state/action dimensions
-    ctrl = controller_class(**control_params[ctrl_id])
-    n, m = ctrl.get_state_dim(), ctrl.get_action_dim() # get dimensions of system
-    x_0 = ctrl.reset() # first state
-    x_1 = ctrl.step(np.zeros(m)) # try step with 0 action
-    assert np.isclose(x_0, ctrl.reset()) # assert reset return back to original state
+def test_controllers():
+    for ctrl_id in ('LQR', 'GPC', 'BPC', 'DynaBoost'):
+        run_controller(ctrl_id, steps=8)
 
 
-def test_stress(ctrl_id):
-    """ Description: run controller in a few high pressure situations """
-    controller_class = tigercontrol.controller(ctrl_id)
-    ctrl = controller_class(**control_params[ctrl_id])
-    n, m = ctrl.get_state_dim(), ctrl.get_action_dim() # get dimensions of system
-    x_0 = ctrl.reset()
-    for t in range(10000):
-        ctrl.step(t * np.ones(m))
-
-
-
-# main file
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--stress", type=bool, help="perform stress test", default=True)
-    parser.add_argument("--ctrl", type=str, help="controller id/name", default="all")
+    parser.add_argument("--stress", action="store_true", help="run 10000 steps")
+    parser.add_argument("--ctrl", default="all", help="controller name")
     args = parser.parse_args()
-
-
-    # if no ctrl specified, run tests for all ctrls
-    if args.ctrl == "all":
-        test_controllers(stress=args.stress)
-    # check specified ctrl is in registry and run individual tests
-    else:
-        if args.ctrl not in tigercontrol.controller_registry.list_ids():
-            raise Exception("{} is not a valid ctrl id".format(args.ctrl))
-        test_controller(args.ctrl, args.stress)
-
-
+    ids = tigercontrol.controller_registry.list_ids() if args.ctrl == "all" else [args.ctrl]
+    for name in ids:
+        run_controller(name, steps=10000 if args.stress else 8)
